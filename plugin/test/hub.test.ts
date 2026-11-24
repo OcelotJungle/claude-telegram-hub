@@ -2050,8 +2050,8 @@ function sessionRig() {
       case "autocompact": return rigOk({ session, window: args[0] === "auto" ? "auto" : Number(args[0]) });
       case "stop": return rigOk({ session, stopped: true, compacted });
       case "cleanup": return rigOk({ session, compacted, backup: "backup.jsonl", skillsRemoved: 0 });
-      case "run": return rigOk({ session, pid: RIG_PID, mode: null, account: null });
-      case "mode": return rigOk({ session, mode: args[0], pid: RIG_PID });
+      case "run": return rigOk({ session, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" });
+      case "mode": return rigOk({ session, mode: args[0], pid: RIG_PID, ownerSwitch: "written" });
       default: return rigRefused("session-unknown", `no such session command: ${sub}`);
     }
   };
@@ -2536,7 +2536,7 @@ describe("session commands", () => {
   });
 
   test("a second /run while one starts, or a window is open, starts nothing", async () => {
-    const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+    const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
     rig.answer("run", gated.answer);
     closedSession();
     await start();
@@ -2576,7 +2576,7 @@ describe("session commands", () => {
   });
 
   test("a start that waits for the turn of a running session says so", async () => {
-    const gated = gatedAnswer([WAITING_LINE], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+    const gated = gatedAnswer([WAITING_LINE], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
     rig.answer("run", gated.answer);
     closedSession();
     await start();
@@ -2586,7 +2586,7 @@ describe("session commands", () => {
   });
 
   test("a start's waiting notice is deleted once rig reports the request runs", async () => {
-    const stepped = steppedAnswer(rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+    const stepped = steppedAnswer(rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
     rig.answer("run", stepped.answer);
     closedSession();
     await start();
@@ -2603,7 +2603,7 @@ describe("session commands", () => {
   });
 
   test("a start's waiting notice still queued when rig reports the request runs never reaches the topic", async () => {
-    const stepped = steppedAnswer(rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+    const stepped = steppedAnswer(rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
     rig.answer("run", stepped.answer);
     closedSession();
     await start();
@@ -2624,7 +2624,7 @@ describe("session commands", () => {
   });
 
   test("a start's waiting notice being sent when rig reports the request runs is deleted once sent", async () => {
-    const stepped = steppedAnswer(rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+    const stepped = steppedAnswer(rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
     rig.answer("run", stepped.answer);
     closedSession();
     await start();
@@ -3322,7 +3322,7 @@ describe("holding across session actions", () => {
   for (const command of ["/run", "/mode plan"]) {
     test(`a /stop of a ${command} that has not connected keeps what it held for the next start`, async () => {
       const clock = newClock();
-      const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+      const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
       rig.answer("run", gated.answer);
       rig.answer("mode", gated.answer);
       closedSession();
@@ -3345,7 +3345,7 @@ describe("holding across session actions", () => {
 
   test("a message that starts a session is held with what arrives during the start, in arrival order", async () => {
     const clock = newClock();
-    const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+    const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
     rig.answer("run", gated.answer);
     closedSession();
     await start({ timers: clock, idleMs: 0 });
@@ -3384,7 +3384,7 @@ describe("holding across session actions", () => {
 
   test("a command result that starts a session is held with what arrives during the start, in arrival order", async () => {
     const clock = newClock();
-    const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null }));
+    const gated = gatedAnswer([], rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" }));
     rig.answer("run", gated.answer);
     closedSession();
     await start({ timers: clock, idleMs: 0 });

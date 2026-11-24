@@ -23,9 +23,16 @@ export const rigStopSchema = z.union([
   z.strictObject({ session, stopped: z.literal(true), compacted: z.union([compacted, skipped, compactError]).nullable() }),
 ]);
 export const rigCleanupSchema = z.strictObject({ session, compacted, backup: z.string(), skillsRemoved: z.number().int().nonnegative() });
-export const rigRunSchema = z.strictObject({ session, pid: z.number().int().positive(), mode: modeSchema.nullable(), account: z.number().int().positive().nullable() });
+// A launch makes its account the session's owner first; when rig cannot, the window may wait on Claude Code's
+// account screen, so rig returns without a registered process (`pid` null).
+const ownerSwitch = {
+  ownerSwitch: z.enum(["written", "unchanged", "unavailable"]),
+  ownerSwitchReason: z.enum(["no-owner-line", "owner-line-unknown", "ids-unreadable", "account-unknown", "several-transcripts", "process-unknown", "transcript-changed", "locked"]).optional(),
+};
+const launchedPid = z.number().int().positive().nullable();
+export const rigRunSchema = z.strictObject({ session, pid: launchedPid, mode: modeSchema.nullable(), account: z.number().int().positive().nullable(), ...ownerSwitch });
 export const rigModeSchema = z.union([
-  z.strictObject({ session, mode: modeSchema, pid: z.number().int().positive() }),
+  z.strictObject({ session, mode: modeSchema, pid: launchedPid, ...ownerSwitch }),
   z.strictObject({ session, mode: modeSchema, changed: z.literal(false) }),
 ]);
 
