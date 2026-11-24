@@ -97,6 +97,12 @@ describe("SessionStore", () => {
     expect(new SessionStore(file).get("s1")).toEqual(noTopic);
   });
 
+  test("a record carrying a field the store no longer knows still loads", () => {
+    const file = join(tempDir(), "sessions.json");
+    writeFileSync(file, JSON.stringify({ s1: { ...rec, awaitingCopySince: 1700000000000 } }));
+    expect(new SessionStore(file).get("s1")).toMatchObject(rec);
+  });
+
   test("setTopicId and setTitle are persisted without touching the other fields", () => {
     const file = join(tempDir(), "sessions.json");
     const a = new SessionStore(file);

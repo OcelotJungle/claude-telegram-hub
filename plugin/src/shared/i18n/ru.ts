@@ -26,8 +26,6 @@ export const ru: Messages = {
 
   untitledTopic: "без названия",
   sessionLaunched: "✅ Сессия запущена",
-  sessionAwaitsAccount: "🔑 Окно на ПК спрашивает, под каким аккаунтом открыть сессию. Выбери там Copy — сессия продолжится в этом топике.",
-  sessionStillAwaitsAccount: "🔑 Окно на ПК ждёт выбора аккаунта. Выбери там Copy — сообщения дойдут в копию сессии. /run откроет окно заново.",
   sessionEnded: "⏹ Сессия завершена",
   sessionNotRunning: "Сессия не запущена",
   sessionAlreadyStarting: "Сессия уже запускается",

@@ -5,8 +5,11 @@ import { z } from "zod";
 const RIG_COMPACT_LIMIT_MS = 10 * 60 * 1000;
 const RIG_STOP_LIMIT_MS = 15 * 1000;
 const RIG_LAUNCH_LIMIT_MS = (90 + 2) * 1000;
+// Rig retries the owner switch for up to a two-second launcher grace plus ninety seconds before the registration
+// wait (its `launchRegistrationDeadline` bounds the retry loop; rig spec, "Account switch").
+const RIG_OWNER_SWITCH_LIMIT_MS = (90 + 2) * 1000;
 const RIG_TRANSPORT_GRACE_MS = 30 * 1000;
-export const RIG_SESSION_LIMIT_MS = RIG_COMPACT_LIMIT_MS + RIG_STOP_LIMIT_MS + RIG_LAUNCH_LIMIT_MS + RIG_TRANSPORT_GRACE_MS;
+export const RIG_SESSION_LIMIT_MS = RIG_COMPACT_LIMIT_MS + RIG_STOP_LIMIT_MS + RIG_OWNER_SWITCH_LIMIT_MS + RIG_LAUNCH_LIMIT_MS + RIG_TRANSPORT_GRACE_MS;
 export const PERMISSION_MODES = ["manual", "auto", "acceptEdits", "plan", "dontAsk"] as const;
 const modeSchema = z.enum(PERMISSION_MODES);
 const session = z.string();
@@ -23,28 +26,21 @@ export const rigStopSchema = z.union([
   z.strictObject({ session, stopped: z.literal(true), compacted: z.union([compacted, skipped, compactError]).nullable() }),
 ]);
 export const rigCleanupSchema = z.strictObject({ session, compacted, backup: z.string(), skillsRemoved: z.number().int().nonnegative() });
-// A launch makes its account the session's owner first; when rig cannot, the window may wait on Claude Code's
-// account screen, so rig returns without a registered process (`pid` null).
-const ownerSwitch = {
-  ownerSwitch: z.enum(["written", "unchanged", "unavailable"]),
-  ownerSwitchReason: z.enum(["no-owner-line", "owner-line-unknown", "ids-unreadable", "account-unknown", "several-transcripts", "process-unknown", "transcript-changed", "locked"]).optional(),
-};
-const launchedPid = z.number().int().positive().nullable();
-export const rigRunSchema = z.strictObject({ session, pid: launchedPid, mode: modeSchema.nullable(), account: z.number().int().positive().nullable(), ...ownerSwitch });
+// A launch makes its account the session's owner first (rig 0.7.17): `written` or `unchanged` with a registered
+// process (`pid` a positive int), or `none` when rig has no account to switch to (the hub always passes one), with
+// `pid` null. A switch rig cannot make is the failure `owner-switch-unavailable`, never a result.
+const switched = { pid: z.number().int().positive(), ownerSwitch: z.enum(["written", "unchanged"]) };
+const notSwitched = { pid: z.null(), ownerSwitch: z.literal("none") };
+export const rigRunSchema = z.union([
+  z.strictObject({ session, mode: modeSchema.nullable(), account: z.number().int().positive().nullable(), ...switched }),
+  z.strictObject({ session, mode: modeSchema.nullable(), account: z.number().int().positive().nullable(), ...notSwitched }),
+]);
 export const rigModeSchema = z.union([
-  z.strictObject({ session, mode: modeSchema, pid: launchedPid, ...ownerSwitch }),
+  z.strictObject({ session, mode: modeSchema, ...switched }),
+  z.strictObject({ session, mode: modeSchema, ...notSwitched }),
   z.strictObject({ session, mode: modeSchema, changed: z.literal(false) }),
 ]);
 
-// `rig session list`: only what the hub reads (the id, the start and the session a copy was made from); a session
-// rig could not read comes as an entry with an `error` and no start.
-const listedSession = z.union([
-  z.object({ id: z.string(), startedAt: z.string(), copyOf: z.string().nullable().optional() }),
-  z.object({ id: z.string(), error: z.object({ code: z.string(), message: z.string() }) }),
-]);
-export const rigListSchema = z.object({ sessions: z.array(listedSession) });
-
-export type RigListed = z.infer<typeof listedSession>;
 export type PermissionMode = z.infer<typeof modeSchema>;
 export type RigCompact = z.infer<typeof rigCompactSchema>;
 export type RigRename = z.infer<typeof rigRenameSchema>;

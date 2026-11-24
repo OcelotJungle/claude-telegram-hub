@@ -182,8 +182,6 @@ type Ending = { actions: number; stopped: boolean; failed: boolean; closing: boo
 // to the session and the ones that had not said hello yet (empty for a plain start, which begins with no window).
 // Held items never go to a connection of that set, so a late hello from the old window changes nothing.
 type Launch = { held: Held[]; old: Set<WS>; mode?: PermissionMode; account?: string; timer?: ReturnType<typeof setTimeout>; ending?: Ending };
-// How a start's notice ends: the window is up, the start failed, or the window waits on the account screen.
-type LaunchEnd = "started" | "failed" | "awaiting";
 // How a stop or a cleanup came out for the hold it set.
 type EndingResult = "ended" | "failed" | "not-running";
 // Topic messages of a session waiting to go to its window together.
@@ -348,13 +346,7 @@ export class Hub {
   private launchNotices = new Map<string, { id: number; text: string; item: string }[]>();
   // How the latest start of a session ended: the start notice then reads
   // "started", or leaves the topic as the loud failure notice comes.
-  // "awaiting": the window waits on Claude Code's account screen, the notice then tells the person to pick Copy.
-  private launchEnds = new Map<string, LaunchEnd>();
-  // Windows of sessions without a topic that may be the copy a person made on the account screen: the check
-  // against `rig session list` that is running (nothing is sent to such a session's topic until it ends), and the
-  // sessions it found not to be one.
-  private copyChecks = new Map<string, Promise<void>>();
-  private notCopies = new Set<string>();
+  private launchEnds = new Map<string, "started" | "failed">();
   private readyTimers = new Set<ReturnType<typeof setTimeout>>();
   // Sessions whose delivery waits for the user to fix the setup.
   private blocked = new Set<string>();
@@ -808,7 +800,6 @@ export class Hub {
       // delivered whatever the mode is now. The ack goes once it is on disk.
       case "send": {
         const target = msg.sessionId ?? sid;
-        if (target) this.checkCopy(target);
         if (target) this.enqueue(target, msg.id, msg.text, msg.notify);
         else this.log.warn(`text from a window that has not said hello, not sent:
 ${msg.text}`);
@@ -843,10 +834,7 @@ ${msg.text}`);
           return;
         }
         this.showTyping(ws);
-        if (sid) {
-          this.checkCopy(sid);
-          this.dropLaunchNotices(sid);
-        }
+        if (sid) this.dropLaunchNotices(sid);
         return;
       case "caughtUp":
         this.catchUps.get(msg.id)?.();
@@ -920,8 +908,6 @@ ${msg.text}`);
   }
 
   private async enable(sessionId: string, cwd: string, account: string | undefined, title: string): Promise<EnableResult> {
-    // A window that may be a copy waiting for a topic does not make one of its own before the check ends.
-    await this.copyChecks.get(sessionId);
     const api = this.requireApi();
     const groupId = this.requireGroup();
     const existing = this.store.get(sessionId);
@@ -986,7 +972,6 @@ ${msg.text}`);
     const title = msg.title;
     if (title) this.spawn(this.chain(msg.sessionId, () => this.retitle(msg.sessionId, title)));
     this.pushState(msg.sessionId);
-    this.checkCopy(msg.sessionId);
   }
 
   // A terminal window is on by default; a record the user turned off stays off.
@@ -1419,8 +1404,7 @@ ${msg.text}`);
   // only after Telegram accepted it. Network and server failures are retried
   // for as long as it takes; a piece Telegram rejects is replaced by a notice.
   private async pump(sessionId: string): Promise<void> {
-    // A window that may be a copy waiting for a topic sends nothing until the check ends (it pumps again then).
-    if (this.pumping.has(sessionId) || this.copyChecks.has(sessionId)) return;
+    if (this.pumping.has(sessionId)) return;
     this.pumping.add(sessionId);
     const base = this.opts.sendRetryBaseMs ?? SEND_RETRY_BASE_MS;
     const max = this.opts.sendRetryMaxMs ?? SEND_RETRY_MAX_MS;
@@ -2084,7 +2068,7 @@ ${msg.text}`);
         if (cmd.args && !this.hasAccounts()) return this.notice(sessionId, msg.noAccounts, "warning");
         if (this.refuseWhileHolding(sessionId)) return;
         if (this.connOf(sessionId)) return this.notice(sessionId, msg.sessionAlreadyRunning, "info");
-        return this.launch(sessionId, cmd.args || undefined, [], true);
+        return this.launch(sessionId, cmd.args || undefined, []);
       case "mode":
         return this.onModeCommand(sessionId, cmd.args);
       case "info":
@@ -2171,7 +2155,6 @@ ${msg.text}`);
     // The mode record to look for later starts where the transcript is now.
     const transcript = this.transcriptOf(sessionId);
     const offset = transcript ? statSync(transcript).size : undefined;
-    const began = this.timers.now();
     this.spawn(this.rig.mode(sessionId, mode, this.launchProgress(sessionId)).then(result => {
       const m = this.m();
       if (!result.ok) {
@@ -2183,26 +2166,8 @@ ${msg.text}`);
         return this.notice(sessionId, m.modeAlready({ mode }), "info");
       }
       this.store.setLaunchedMode(sessionId, mode, offset);
-      this.windowStarted(sessionId, entry, began, result.value.ownerSwitch);
+      this.awaitWindow(sessionId, entry);
     }));
-  }
-
-  // rig started the window (`began`: when the call was made). When it could not switch the session's owner, the
-  // window waits on Claude Code's account screen: no start deadline then (nothing connects as this session until
-  // the person picks), the start ends as "awaiting a copy", and what it held is kept for the copy. Otherwise the
-  // window has this long to say hello.
-  private windowStarted(sessionId: string, entry: Launch, began: number, ownerSwitch: "written" | "unchanged" | "unavailable"): void {
-    if (this.launches.get(sessionId) !== entry) return;
-    if (ownerSwitch !== "unavailable") {
-      this.store.setAwaitingCopy(sessionId, undefined);
-      return this.awaitWindow(sessionId, entry);
-    }
-    this.clearTimer(entry.timer);
-    this.launches.delete(sessionId);
-    this.store.setAwaitingCopy(sessionId, began);
-    this.log.info(`session ${sessionId} waits on the account screen; ${entry.held.length} held item(s) kept for its copy`);
-    this.launchEnded(sessionId, "awaiting");
-    this.keepHeld(sessionId, entry.held);
   }
 
   private accountOf(sessionId: string): { account?: string } {
@@ -2367,13 +2332,7 @@ ${msg.text}`);
 
   // Starts a session without a window with `rig session run`: the account given, else the one it ran on
   // last. The messages wait until the session connects; one start at a time.
-  // `explicit`: the person asked for the start (/run); a plain message does not relaunch a session whose window
-  // waits on the account screen.
-  private launch(sessionId: string, account: string | undefined, held: Held[], explicit = false): void {
-    if (!explicit && this.store.get(sessionId)?.awaitingCopySince !== undefined && !this.launches.has(sessionId) && !this.connOf(sessionId)) {
-      this.keepHeld(sessionId, held);
-      return this.notice(sessionId, this.m().sessionStillAwaitsAccount, "info");
-    }
+  private launch(sessionId: string, account: string | undefined, held: Held[]): void {
     const saved = this.retained.get(sessionId) ?? [];
     this.retained.delete(sessionId);
     for (const h of held) this.keepInOrder(saved, h);
@@ -2399,7 +2358,6 @@ ${msg.text}`);
     this.launchEnds.delete(sessionId);
     this.launchNotice(sessionId, this.m().launching({ account: chosen ? literal(chosen) : undefined }));
     this.log.info(`starting session ${sessionId} with rig${chosen ? `, account ${chosen}` : ""}`);
-    const began = this.timers.now();
     this.spawn(this.rig.run(sessionId, chosen ? { account: chosen } : {}, this.launchProgress(sessionId)).then(result => {
       if (!result.ok) {
         if (result.error.kind === "rig") this.log.warn(`session ${sessionId}: rig refused to start it (${result.error.code}): ${result.error.message}`);
@@ -2407,7 +2365,7 @@ ${msg.text}`);
         return this.notice(sessionId, failureOutcome(result.error, this.m()).text, "error");
       }
       this.store.setLaunchedMode(sessionId, undefined, undefined);
-      this.windowStarted(sessionId, entry, began, result.value.ownerSwitch);
+      this.awaitWindow(sessionId, entry);
     }));
   }
 
@@ -2417,11 +2375,6 @@ ${msg.text}`);
   // Command results the agent has not got go after the held messages, so one
   // held for this start is not sent twice.
   private launched(ws: WS, sessionId: string): void {
-    // The session's own window came up after all (the account screen was left another way): nothing waits for a copy.
-    if (this.store.get(sessionId)?.awaitingCopySince !== undefined) {
-      this.store.setAwaitingCopy(sessionId, undefined);
-      this.launchEnded(sessionId, "started");
-    }
     const l = this.launches.get(sessionId);
     if (!l) {
       const saved = this.retained.get(sessionId);
@@ -2456,56 +2409,6 @@ ${msg.text}`);
     this.launchEnded(sessionId, "started");
     if (!l.held.length && !this.execs) return;
     this.replay(sessionId, l.held, () => this.execs?.connected(sessionId));
-  }
-
-  // A window of a session with no topic may be the copy a person made on Claude Code's account screen for a session
-  // that waits for one. Which it is, only `rig session list` knows (the copy's transcript names its origin), and it
-  // knows it only once the window has written its transcript: the plugin says hello when Claude Code starts it,
-  // before that. So the check runs on the window's events (hello, a new session, text, a turn), never on a timer,
-  // and ends for good only when the list holds the session. Until it ends nothing is sent for the session, so no
-  // topic of its own is made before the copy has taken the old one.
-  private checkCopy(sessionId: string): void {
-    if (this.copyChecks.has(sessionId) || this.notCopies.has(sessionId)) return;
-    if (this.store.get(sessionId)?.topicId !== undefined) return;
-    const waiting = this.store.awaitingCopies().filter(w => w.sessionId !== sessionId);
-    if (!waiting.length) return;
-    const check = this.followCopy(sessionId, waiting).finally(() => {
-      this.copyChecks.delete(sessionId);
-      this.spawn(this.pump(sessionId));
-    });
-    this.copyChecks.set(sessionId, check);
-    this.spawn(check);
-  }
-
-  // The newest copy of a waiting session made after its launch takes the session's topic and the messages kept for it.
-  private async followCopy(sessionId: string, waiting: { sessionId: string; since: number }[]): Promise<void> {
-    const listed = await this.rig.list();
-    if (!listed.ok) return this.log.warn(`session ${sessionId}: rig session list failed, checked again on its next event: ${rigErrorText(listed.error, this.m())}`);
-    const entries = listed.value.flatMap(e => ("error" in e ? [] : [{ id: e.id, copyOf: e.copyOf ?? undefined, startedAt: Date.parse(e.startedAt) }]));
-    if (!entries.some(e => e.id === sessionId)) return;
-    const origin = waiting
-      .map(w => ({ from: w.sessionId, copy: entries.filter(e => e.copyOf === w.sessionId && e.startedAt >= w.since).sort((a, b) => b.startedAt - a.startedAt)[0] }))
-      .find(w => w.copy?.id === sessionId);
-    if (!origin) {
-      this.notCopies.add(sessionId);
-      return;
-    }
-    const from = origin.from;
-    // The marker may have ended, or the copy got a topic, while the list was being read.
-    if (this.store.get(from)?.awaitingCopySince === undefined || this.store.get(sessionId)?.topicId !== undefined) return;
-    this.log.info(`session ${sessionId} is the copy of ${from} made on the account screen: the topic moves to it`);
-    // The start notice that asked for Copy now says the session runs: its copy does.
-    this.launchEnded(from, "started");
-    this.launchEnds.delete(from);
-    this.launchNotices.delete(from);
-    this.outbox.moveSession(from, sessionId);
-    this.store.moveTopic(from, sessionId);
-    this.pushState(sessionId);
-    const kept = this.retained.get(from) ?? [];
-    this.retained.delete(from);
-    if (!kept.length) return;
-    if (this.connOf(sessionId)) this.replay(sessionId, kept, () => this.execs?.connected(sessionId));
-    else this.keepHeld(sessionId, kept);
   }
 
   // Hands held messages and command results to the session's window, in the
@@ -2934,16 +2837,11 @@ ${msg.text}`);
   }
 
   private retainHeld(sessionId: string, held: Held[]): void {
-    const saved = this.keepHeld(sessionId, held);
-    if (saved.length) this.notice(sessionId, this.m().pendingDelivery({ count: saved.length }), "warning");
-  }
-
-  // The items join the session's kept ones, in order, for its next window; returns everything kept now.
-  private keepHeld(sessionId: string, held: Held[]): Held[] {
     const saved = this.retained.get(sessionId) ?? [];
     for (const h of held) this.keepInOrder(saved, h);
-    if (saved.length) this.retained.set(sessionId, saved);
-    return saved;
+    if (!saved.length) return;
+    this.retained.set(sessionId, saved);
+    this.notice(sessionId, this.m().pendingDelivery({ count: saved.length }), "warning");
   }
 
   private rerouteBatch(sessionId: string, ws: WS, messages: Message[]): boolean {
@@ -3018,33 +2916,28 @@ ${msg.text}`);
     this.launchNotices.set(sessionId, [...(this.launchNotices.get(sessionId) ?? []), notice]);
     const end = this.launchEnds.get(sessionId);
     if (this.connOf(sessionId)?.data.busy || end === "failed") this.dropLaunchNotices(sessionId);
-    else if (end) this.editLaunchNotice(notice, end);
+    else if (end === "started") this.editLaunchNotice(notice);
   }
 
   // The start notice is one message: a queued one changes in place, one in
-  // the topic is edited, and a failed start takes it away. A start whose window waits on the account screen
-  // ends with the text that tells the person what to pick.
-  private launchEnded(sessionId: string, end: LaunchEnd): void {
+  // the topic is edited, and a failed start takes it away.
+  private launchEnded(sessionId: string, end: "started" | "failed"): void {
     this.launchEnds.set(sessionId, end);
     for (const item of this.outbox.items().filter(i => i.sessionId === sessionId && i.id.startsWith(LAUNCH_NOTICE))) {
-      if (end === "failed") this.outbox.remove(item.id);
-      else this.outbox.setText(item.id, this.endText(end));
+      if (end === "started") this.outbox.setText(item.id, this.m().sessionLaunched);
+      else this.outbox.remove(item.id);
     }
     if (end === "failed") return this.dropLaunchNotices(sessionId);
-    for (const notice of this.launchNotices.get(sessionId) ?? []) this.editLaunchNotice(notice, end);
+    for (const notice of this.launchNotices.get(sessionId) ?? []) this.editLaunchNotice(notice);
   }
 
-  private endText(end: "started" | "awaiting"): string {
-    return end === "started" ? this.m().sessionLaunched : this.m().sessionAwaitsAccount;
-  }
-
-  private editLaunchNotice(notice: { id: number; text: string }, end: "started" | "awaiting"): void {
+  private editLaunchNotice(notice: { id: number; text: string }): void {
     const api = this.opts.api;
     const groupId = this.opts.config().groupId;
-    const text = this.endText(end);
-    if (notice.text === text || !api || !groupId) return;
-    notice.text = text;
-    this.spawn(api.editMessageText(groupId, notice.id, text).catch(e => this.log.warn(`editing start notice ${notice.id} failed: ${e}`)));
+    const launched = this.m().sessionLaunched;
+    if (notice.text === launched || !api || !groupId) return;
+    notice.text = launched;
+    this.spawn(api.editMessageText(groupId, notice.id, launched).catch(e => this.log.warn(`editing start notice ${notice.id} failed: ${e}`)));
   }
 
   private dropLaunchNotices(sessionId: string): void {
