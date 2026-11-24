@@ -108,6 +108,13 @@ export class Outbox {
     return this.data.items;
   }
 
+  // What waits for one session now waits for another (a topic moved to it).
+  moveSession(from: string, to: string): void {
+    if (!this.data.items.some(i => i.sessionId === from)) return;
+    this.data.items = this.data.items.map(i => (i.sessionId === from ? { ...i, sessionId: to } : i));
+    this.save();
+  }
+
   sessions(): string[] {
     return [...new Set(this.data.items.map(i => i.sessionId))];
   }

@@ -1,7 +1,7 @@
 import type { Language, Messages } from "../shared/i18n/index.ts";
 import type { InfoData } from "../shared/info-data.ts";
 import type { Platform } from "../shared/platform.ts";
-import type { PermissionMode, RigAutocompact, RigCleanup, RigCompact, RigMode, RigRename, RigRun, RigRunOptions, RigStop, SessionProgress } from "./rig-session.ts";
+import type { PermissionMode, RigAutocompact, RigCleanup, RigCompact, RigListed, RigMode, RigRename, RigRun, RigRunOptions, RigStop, SessionProgress } from "./rig-session.ts";
 
 import { spawn } from "child_process";
 import { homedir } from "os";
@@ -15,7 +15,7 @@ import { plainLines } from "./rig-output.ts";
 import { literal } from "../shared/markdown.ts";
 import { LANGUAGES } from "../shared/protocol.ts";
 import { PLATFORM } from "../shared/platform.ts";
-import { isPermissionMode, RIG_SESSION_LIMIT_MS, rigAutocompactSchema, rigCleanupSchema, rigCompactSchema, rigModeSchema, rigRenameSchema, rigRunSchema, rigStopSchema, sessionProgress } from "./rig-session.ts";
+import { isPermissionMode, RIG_SESSION_LIMIT_MS, rigAutocompactSchema, rigCleanupSchema, rigCompactSchema, rigListSchema, rigModeSchema, rigRenameSchema, rigRunSchema, rigStopSchema, sessionProgress } from "./rig-session.ts";
 
 const MS_PER_SECOND = 1000;
 const FEATURE_NAME = /^[a-z][a-z0-9-]*$/;
@@ -294,6 +294,12 @@ export class Rig {
     if (!SESSION_ID.test(sessionId)) return { ok: false, error: { kind: "badSession" } };
     // The schema is rig's contract: an answer that breaks it fails as a whole, with the schema's message.
     return this.query(["info", "--session", sessionId], infoDataSchema);
+  }
+
+  // Every session rig knows, newest first.
+  async list(): Promise<RigResult<RigListed[]>> {
+    const result = await this.query(["session", "list"], rigListSchema);
+    return result.ok ? { ok: true, value: result.value.sessions } : result;
   }
 
   // The language rig keeps; English when rig is missing or fails in any way.

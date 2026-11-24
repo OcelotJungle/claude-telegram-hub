@@ -427,6 +427,29 @@ the sound of the results and the `/cleanup` texts are in `cleanup-design.md`. `/
   window is still connected, the items go back to that window, because the session is still running; the same for `/mode`
   that changed nothing (`changed: false`) and `/stop` that found nothing running. An open decision: whether a refused stop
   with the window open should keep the items for the next start instead.
+- **A window that waits on the account screen.** `rig session run` and `rig session mode` report `ownerSwitch`
+  (`written`, `unchanged`, `unavailable`). On `unavailable` rig could not switch the session's owner, `pid` is null, and
+  the window may wait on Claude Code's account screen (Exit / Change login / Copy): nothing connects as this session until
+  the person picks. The hub then ends the start with no "did not connect" failure: the start notice becomes "pick Copy
+  in the window on the PC", the record gets a persisted marker `awaitingCopySince` (the time the launch began, kept in
+  the session store, so it survives a hub restart), and what the start held is kept for the copy. A `/mode` that
+  comes back `unavailable` behaves the same. A `session-ending` answer to `/run` is handled like the one to `/mode`: rig's
+  refusal is shown, and no marker is set.
+  - While the marker is set a plain topic message never relaunches the old id: it is kept and the topic gets one short
+    notice ("the window waits for the account choice, `/run` opens it again"). An explicit `/run` relaunches, and its own
+    result sets or clears the marker. A window of the old id that connects clears the marker and gets the kept messages.
+  - **Following the copy.** Copy makes a new session id whose transcript head names its origin (`forkedFrom.sessionId`),
+    which `rig session list` reports as `copyOf`. When a window of a session without a topic attaches, says a new session
+    (`/clear`, `/resume`), sends text or starts a turn, and some record carries the marker, the hub asks `rig session list`
+    once. If the window's entry has `copyOf` equal to the marked id and `startedAt` not before the marker time (the
+    newest such copy when there are several), the topic moves to the copy: the copy's record takes the old record's
+    `topicId`, enabled flag and project (its own account wins over the old one: the copy window knows it), the old record
+    loses the topic and the marker, queued pieces of the old session go to the copy, and the kept messages are replayed to
+    it. Nothing is sent for the window's session, and no topic of its own is made for it, until the check ends.
+  - There is no timer polling. A plugin says hello as soon as Claude Code starts it, and Claude Code writes the
+    transcript lazily with its first messages, so at hello the list may not hold the copy yet. The check therefore ends
+    for good ("not a copy") only when the list holds the window's own entry and no marked id matches; an entry that is
+    missing, or a failed list call, is checked again on the window's next event.
 - A button press that is stale (its message no longer current), malformed or from a user who is not authorised never
   reaches `rig session stop|run|mode`: it is answered and ignored. `/run`, `/mode` and a mode button while an action is
   in progress answer "Session is already starting" (a start or a mode change) or "Session is being stopped or cleaned up"
@@ -576,6 +599,12 @@ Automated tests (`bun test`):
   the `session-waiting` progress line, rig missing) and the topic shows the matching text; the `/info` text in all
   cases (no limits, no context figure, autocompact off); autolaunch through `rig session run` for a message and for
   a command result of a session with no window;
+- the account screen: `ownerSwitch: unavailable` from `/run` and from `/mode` ends the start with the account notice, no
+  start failure and a persisted marker; a plain message while marked gets one notice and no relaunch; `/run` relaunches
+  and sets or clears the marker; a copy (`copyOf` = the marked id, listed after the launch) takes the topic, the kept
+  messages and the queued pieces, and the newest of several copies wins; a window made before the launch, of another
+  session, of no session or without a `copyOf` does not; a copy listed only after its hello is found on its next event;
+  the marker and the copy's topic survive a hub restart; the old id's own window clears the marker;
 - sending files: checks before sending, type by extension, albums and their boundaries, caption, order
   with text, sound by mode, retry after reconnect without a duplicate, photos as documents after a refusal,
   a refusal and a missing copy, deleting copies;

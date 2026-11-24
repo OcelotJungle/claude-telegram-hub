@@ -2025,6 +2025,7 @@ describe("subagent cards", () => {
 type RigCall = { sub: string; sid: string; args: string[] };
 type RigGate = { signal?: AbortSignal; progress?: RigProgress };
 type RigAnswer = RigOutput | ((gate: RigGate) => Promise<RigOutput>);
+type RigListedSession = { id: string; startedAt: string; copyOf: string | null };
 
 const rigOk = (value: object): RigOutput => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
 const rigRefused = (code: string, message: string): RigOutput => ({ code: 1, stdout: commandFailure(code, message), stderr: "" });
@@ -2043,8 +2044,11 @@ function sessionRig() {
   const infos: string[] = [];
   const answers = new Map<string, RigAnswer>();
   const compacted = { tokensBefore: TOKENS_BEFORE, tokensAfter: TOKENS_AFTER };
+  // What `rig session list` reports; a test adds the sessions it wants rig to know.
+  const listed: RigListedSession[] = [];
   const fixture = (sub: string, session: string, args: string[]): RigOutput => {
     switch (sub) {
+      case "list": return rigOk({ sessions: listed });
       case "compact": return rigOk({ session, ...compacted });
       case "rename": return rigOk({ session, name: args[0] });
       case "autocompact": return rigOk({ session, window: args[0] === "auto" ? "auto" : Number(args[0]) });
@@ -2069,7 +2073,7 @@ function sessionRig() {
     const answer = answers.get(sub) ?? fixture(sub, sid, args);
     return typeof answer === "function" ? answer({ ...(signal ? { signal } : {}), ...(progress ? { progress } : {}) }) : answer;
   };
-  return { run, calls, infos, answer: (sub: string, answer: RigAnswer) => void answers.set(sub, answer) };
+  return { run, calls, infos, listed, answer: (sub: string, answer: RigAnswer) => void answers.set(sub, answer) };
 }
 
 // An answer that prints its progress lines, then waits to be released.
@@ -2763,6 +2767,237 @@ describe("session commands", () => {
     await waitFor(() => fake.callsOf("answerCallbackQuery").length === 1, WAIT_MS, "the answer");
     expect(rig.calls).toEqual([]);
   });
+});
+
+// rig could not switch the session's owner, so its window waits on Claude Code's account screen: the person picks Copy there, which makes a new session id, and the topic follows the copy.
+describe("an account switch the window waits on", () => {
+  const SID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const COPY = "cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const OTHER = "99999999-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const ACCOUNT = "2";
+  const LAUNCH_AT_MS = 10_000;
+  const COPY_DELAY_MS = 5_000;
+  const UNAVAILABLE = rigOk({ session: SID, pid: null, mode: null, account: null, ownerSwitch: "unavailable", ownerSwitchReason: "locked" });
+  const UNAVAILABLE_MODE = rigOk({ session: SID, mode: "plan", pid: null, ownerSwitch: "unavailable", ownerSwitchReason: "locked" });
+  const STARTED = rigOk({ session: SID, pid: RIG_PID, mode: null, account: null, ownerSwitch: "unchanged" });
+  const msg = (text: string) => topicMsg({ chatId: GROUP, threadId: TOPIC_ID, fromId: ME, text });
+  let rig: ReturnType<typeof sessionRig>;
+  beforeEach(() => {
+    rig = sessionRig();
+  });
+  const start = async (extra: StartOptions = {}) => {
+    await startHub({ findRig: () => "rig-file", runRig: rig.run, ...extra });
+    await settle();
+  };
+  const texts = () => fake.texts().map(t => t.text);
+  const edits = () => fake.callsOf("editMessageText").map(c => String(c.text));
+  const shown = () => [...texts(), ...edits()];
+  const callsOf = (sub: string) => rig.calls.filter(c => c.sub === sub);
+  const closedSession = () => new SessionStore(join(dir, "sessions.json")).set(SID, { topicId: TOPIC_ID, title: "T", project: "p", enabled: true, cwd: CWD, account: ACCOUNT });
+  const record = (sessionId: string) => new SessionStore(join(dir, "sessions.json")).get(sessionId);
+  const iso = (ms: number) => new Date(ms).toISOString();
+  // A start that ends on the account screen, on a manual clock that stands at LAUNCH_AT_MS when the call is made.
+  const awaiting = async (clock: Clock, command = "/run") => {
+    closedSession();
+    rig.answer("run", UNAVAILABLE);
+    await start({ timers: clock, idleMs: 0 });
+    await clock.advance(LAUNCH_AT_MS);
+    fake.pushUpdate(msg(command));
+    await waitFor(() => callsOf("run").length === 1, WAIT_MS, "the run call");
+    await waitFor(() => shown().includes(en.sessionAwaitsAccount), WAIT_MS, "the account notice");
+  };
+  const copyListed = (copyOf: string | null, startedAtMs: number, id = COPY) => rig.listed.push({ id, startedAt: iso(startedAtMs), copyOf });
+  const checkEnded = (sessionId: string) => waitFor(() => !hub["copyChecks"].has(sessionId), WAIT_MS, "the copy check ended");
+
+  test("a start rig could not switch ends with the account notice, no start failure comes, and the wait is marked", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    await clock.advance(CONNECT_WAIT_MS);
+    expect(shown()).not.toContain(en.sessionDidNotStart({ seconds: CONNECT_WAIT_MS / MS_PER_S }));
+    expect(record(SID)?.awaitingCopySince).toBe(LAUNCH_AT_MS);
+  });
+
+  test("a plain message while the window waits does not start the session again and gets one notice", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    fake.pushUpdate(msg("hello there"));
+    await startedAs(en.sessionStillAwaitsAccount);
+    fake.pushUpdate(msg("and again"));
+    await waitFor(() => texts().filter(t => t === en.sessionStillAwaitsAccount).length === 2, WAIT_MS, "the second notice");
+    expect(callsOf("run")).toHaveLength(1);
+  });
+
+  test("the kept messages go to the copy, which takes the topic, and its text goes to the old topic", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    fake.pushUpdate(msg("hello there"));
+    await startedAs(en.sessionStillAwaitsAccount);
+    copyListed(SID, LAUNCH_AT_MS + COPY_DELAY_MS);
+    const w = await connect(cliHello(COPY));
+    await waitFor(() => record(COPY)?.topicId === TOPIC_ID, WAIT_MS, "the topic moved");
+    await waitFor(() => edits().includes(en.sessionLaunched), WAIT_MS, "the start notice says the session runs");
+    expect(fake.callsOf("deleteMessage")).toEqual([]);
+    await passReadyDelay(clock);
+    const inbound = await w.next("inbound", m => m.content === "hello there", WAIT_MS);
+    expect(inbound.content).toBe("hello there");
+    expect(callsOf("list").length).toBeGreaterThan(0);
+    w.send({ type: "send", id: "x1", text: "from the copy", notify: false });
+    await waitFor(() => fake.texts().some(t => t.text === "from the copy"), WAIT_MS, "the copy's text");
+    expect(fake.texts().find(t => t.text === "from the copy")).toMatchObject({ message_thread_id: TOPIC_ID });
+    expect(fake.callsOf("createForumTopic")).toEqual([]);
+    expect(record(COPY)).toMatchObject({ topicId: TOPIC_ID, enabled: true, project: "p", account: ACCOUNT });
+    expect(record(SID)?.topicId).toBeUndefined();
+    expect(record(SID)?.awaitingCopySince).toBeUndefined();
+  });
+
+  test("a copy listed only after its window said hello takes the topic on the window's next event", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    const w = await connect(cliHello(COPY));
+    await waitFor(() => callsOf("list").length === 1, WAIT_MS, "the first list");
+    await checkEnded(COPY);
+    expect(record(COPY)?.topicId).toBeUndefined();
+    expect(record(SID)?.awaitingCopySince).toBe(LAUNCH_AT_MS);
+    copyListed(SID, LAUNCH_AT_MS + COPY_DELAY_MS);
+    w.send({ type: "send", id: "x1", text: "from the copy", notify: false });
+    await waitFor(() => fake.texts().some(t => t.text === "from the copy"), WAIT_MS, "the copy's text");
+    expect(fake.texts().find(t => t.text === "from the copy")).toMatchObject({ message_thread_id: TOPIC_ID });
+    expect(fake.callsOf("createForumTopic")).toEqual([]);
+    expect(record(COPY)?.topicId).toBe(TOPIC_ID);
+  });
+
+  const NOT_COPIES = [
+    { name: "made before the launch", copyOf: SID, startedAt: LAUNCH_AT_MS - 1 },
+    { name: "of another session", copyOf: OTHER, startedAt: LAUNCH_AT_MS + COPY_DELAY_MS },
+    { name: "of no session", copyOf: null, startedAt: LAUNCH_AT_MS + COPY_DELAY_MS },
+  ];
+  for (const c of NOT_COPIES) {
+    test(`a window ${c.name} does not take the topic`, async () => {
+      const clock = newClock();
+      await awaiting(clock);
+      fake.pushUpdate(msg("hello there"));
+      await startedAs(en.sessionStillAwaitsAccount);
+      copyListed(c.copyOf, c.startedAt);
+      const w = await connect(cliHello(COPY));
+      await waitFor(() => callsOf("list").length === 1, WAIT_MS, "the list");
+      await checkEnded(COPY);
+      w.send({ type: "send", id: "x1", text: "its own text", notify: false });
+      await waitFor(() => fake.callsOf("createForumTopic").length === 1, WAIT_MS, "its own topic");
+      expect(fake.callsOf("createForumTopic")).toHaveLength(1);
+      expect(record(SID)).toMatchObject({ topicId: TOPIC_ID, awaitingCopySince: LAUNCH_AT_MS });
+      expect(w.messages.filter(m => m.type === "inbound")).toEqual([]);
+      expect(callsOf("list")).toHaveLength(1);
+    });
+  }
+
+  test("the newest of several copies made after the launch takes the topic", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    copyListed(SID, LAUNCH_AT_MS + COPY_DELAY_MS, OTHER);
+    copyListed(SID, LAUNCH_AT_MS + 2 * COPY_DELAY_MS);
+    const older = await connect(cliHello(OTHER));
+    await checkEnded(OTHER);
+    expect(record(OTHER)?.topicId).toBeUndefined();
+    const newer = await connect(cliHello(COPY));
+    newer.send({ type: "send", id: "x1", text: "from the newest", notify: false });
+    await waitFor(() => fake.texts().some(t => t.text === "from the newest"), WAIT_MS, "the newest copy's text");
+    expect(record(COPY)?.topicId).toBe(TOPIC_ID);
+    expect(older.messages.filter(m => m.type === "inbound")).toEqual([]);
+  });
+
+  test("the wait for a copy survives a hub restart and the copy still takes the topic", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    await hub.stop();
+    expect(record(SID)?.awaitingCopySince).toBe(LAUNCH_AT_MS);
+    await start({ idleMs: 0 });
+    copyListed(SID, LAUNCH_AT_MS + COPY_DELAY_MS);
+    const w = await connect(cliHello(COPY));
+    w.send({ type: "send", id: "x1", text: "after the restart", notify: false });
+    await waitFor(() => fake.texts().some(t => t.text === "after the restart"), WAIT_MS, "the copy's text");
+    expect(fake.texts().find(t => t.text === "after the restart")).toMatchObject({ message_thread_id: TOPIC_ID });
+    expect(record(COPY)?.topicId).toBe(TOPIC_ID);
+    expect(record(SID)?.awaitingCopySince).toBeUndefined();
+  });
+
+  test("a mode change rig could not switch behaves like a start: the account notice, no failure, a marked wait", async () => {
+    const clock = newClock();
+    rig.answer("mode", UNAVAILABLE_MODE);
+    closedSession();
+    await start({ timers: clock, idleMs: 0 });
+    const old = await enabled(SID);
+    await clock.advance(LAUNCH_AT_MS);
+    fake.pushUpdate(msg("/mode plan"));
+    await waitFor(() => callsOf("mode").length === 1, WAIT_MS, "the mode call");
+    await waitFor(() => shown().includes(en.sessionAwaitsAccount), WAIT_MS, "the account notice");
+    old.close();
+    await waitFor(() => !hub.isConnected(SID), WAIT_MS, "the old window gone");
+    await clock.advance(CONNECT_WAIT_MS);
+    expect(shown()).not.toContain(en.sessionDidNotStart({ seconds: CONNECT_WAIT_MS / MS_PER_S }));
+    expect(record(SID)?.awaitingCopySince).toBe(LAUNCH_AT_MS);
+    copyListed(SID, LAUNCH_AT_MS + COPY_DELAY_MS);
+    const w = await connect(cliHello(COPY));
+    w.send({ type: "send", id: "x1", text: "from the copy", notify: false });
+    await waitFor(() => fake.texts().some(t => t.text === "from the copy"), WAIT_MS, "the copy's text");
+    expect(record(COPY)?.topicId).toBe(TOPIC_ID);
+  });
+
+  test("/run while the window waits starts the session again, and its result clears the wait", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    rig.answer("run", STARTED);
+    fake.pushUpdate(msg("/run"));
+    await waitFor(() => callsOf("run").length === 2, WAIT_MS, "the second run call");
+    await waitFor(() => record(SID)?.awaitingCopySince === undefined, WAIT_MS, "the wait cleared");
+    await plugin(SID);
+    await waitFor(() => shown().includes(en.sessionLaunched), WAIT_MS, "the started text");
+  });
+
+  test("/run that finds the window on the account screen again keeps the wait, from the new launch", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    await clock.advance(LAUNCH_AT_MS);
+    fake.pushUpdate(msg("/run"));
+    await waitFor(() => callsOf("run").length === 2, WAIT_MS, "the second run call");
+    await waitFor(() => record(SID)?.awaitingCopySince === 2 * LAUNCH_AT_MS, WAIT_MS, "the wait moved to the new launch");
+  });
+
+  test("a window of the old session itself ends the wait and gets the kept messages", async () => {
+    const clock = newClock();
+    await awaiting(clock);
+    fake.pushUpdate(msg("hello there"));
+    await startedAs(en.sessionStillAwaitsAccount);
+    const w = await plugin(SID);
+    await passReadyDelay(clock);
+    const inbound = await w.next("inbound", m => m.content === "hello there", WAIT_MS);
+    expect(inbound.content).toBe("hello there");
+    expect(record(SID)?.awaitingCopySince).toBeUndefined();
+    expect(callsOf("run")).toHaveLength(1);
+  });
+
+  const ENDING = "The session is ending";
+  const ENDINGS = [
+    { sub: "run", command: "/run", window: false },
+    { sub: "mode", command: "/mode plan", window: true },
+  ];
+  for (const c of ENDINGS) {
+    test(`rig's session-ending on ${c.sub} shows rig's words, starts no wait and no start failure comes`, async () => {
+      const clock = newClock();
+      rig.answer(c.sub, rigRefused("session-ending", ENDING));
+      closedSession();
+      await start({ timers: clock, idleMs: 0 });
+      if (c.window) await enabled(SID);
+      fake.pushUpdate(msg(c.command));
+      const failure = await startedAs(ENDING);
+      expect(failure.disable_notification).toBe(false);
+      await clock.advance(CONNECT_WAIT_MS);
+      expect(shown()).not.toContain(en.sessionDidNotStart({ seconds: CONNECT_WAIT_MS / MS_PER_S }));
+      expect(shown()).not.toContain(en.sessionAwaitsAccount);
+      expect(record(SID)?.awaitingCopySince).toBeUndefined();
+    });
+  }
+
+  const startedAs = (text: string) => waitFor(() => fake.texts().find(t => t.text === text), WAIT_MS, `"${text}" sent`);
 });
 
 // While a session is stopped, cleaned, switched to another mode or started, whatever arrives for it is held and goes, in arrival order, to the next window once it connects.

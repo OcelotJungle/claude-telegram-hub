@@ -36,6 +36,15 @@ export const rigModeSchema = z.union([
   z.strictObject({ session, mode: modeSchema, changed: z.literal(false) }),
 ]);
 
+// `rig session list`: only what the hub reads (the id, the start and the session a copy was made from); a session
+// rig could not read comes as an entry with an `error` and no start.
+const listedSession = z.union([
+  z.object({ id: z.string(), startedAt: z.string(), copyOf: z.string().nullable().optional() }),
+  z.object({ id: z.string(), error: z.object({ code: z.string(), message: z.string() }) }),
+]);
+export const rigListSchema = z.object({ sessions: z.array(listedSession) });
+
+export type RigListed = z.infer<typeof listedSession>;
 export type PermissionMode = z.infer<typeof modeSchema>;
 export type RigCompact = z.infer<typeof rigCompactSchema>;
 export type RigRename = z.infer<typeof rigRenameSchema>;

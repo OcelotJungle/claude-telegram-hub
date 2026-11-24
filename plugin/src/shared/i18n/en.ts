@@ -29,6 +29,8 @@ export const en = {
   // Topic and session.
   untitledTopic: "untitled",
   sessionLaunched: "✅ Session started",
+  sessionAwaitsAccount: "🔑 The window on the PC asks which account to open the session under. Pick Copy there — the session continues in this topic.",
+  sessionStillAwaitsAccount: "🔑 The window on the PC waits for the account choice. Pick Copy there — messages will reach the copy of the session. /run opens the window again.",
   sessionEnded: "⏹ Session ended",
   sessionNotRunning: "Session is not running",
   sessionAlreadyStarting: "Session is already starting",

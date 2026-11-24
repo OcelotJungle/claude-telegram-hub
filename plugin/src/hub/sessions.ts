@@ -16,6 +16,8 @@ const CSWAP_PROFILE = /^(\d+)-/;
 // cwd and account: where and on which cswap account the session last ran;
 // transcript: its transcript file, as Claude Code's hook named it.
 // launchedMode and launchedModeOffset: the mode and transcript size at the last mode-specific launch.
+// awaitingCopySince: when (ms) a launch left the window on Claude Code's account screen; a copy the person
+// makes there takes over the topic. Kept in the file, so a hub restart does not forget it.
 export type SessionRecord = {
   topicId?: number;
   title: string;
@@ -27,6 +29,7 @@ export type SessionRecord = {
   transcript?: string;
   launchedMode?: string;
   launchedModeOffset?: number;
+  awaitingCopySince?: number;
 };
 
 const dataSchema: z.ZodType<Record<string, SessionRecord>> = z.record(
@@ -42,6 +45,7 @@ const dataSchema: z.ZodType<Record<string, SessionRecord>> = z.record(
     transcript: z.string().optional(),
     launchedMode: z.string().optional(),
     launchedModeOffset: z.number().optional(),
+    awaitingCopySince: z.number().optional(),
   }),
 );
 
@@ -121,6 +125,41 @@ export class SessionStore {
     if (!rec) return;
     const { launchedMode: _mode, launchedModeOffset: _offset, ...rest } = rec;
     this.data[sessionId] = mode ? { ...rest, launchedMode: mode, launchedModeOffset: offset } : rest;
+    this.save();
+  }
+
+  // `since` set: the session waits for a copy since then; undefined: it does not.
+  setAwaitingCopy(sessionId: string, since: number | undefined): void {
+    const rec = this.data[sessionId];
+    if (!rec || rec.awaitingCopySince === since) return;
+    const { awaitingCopySince: _since, ...rest } = rec;
+    this.data[sessionId] = since === undefined ? rest : { ...rest, awaitingCopySince: since };
+    this.save();
+  }
+
+  // The sessions that wait for a copy, with the time each began waiting.
+  awaitingCopies(): { sessionId: string; since: number }[] {
+    return Object.entries(this.data).flatMap(([sessionId, rec]) => (rec.awaitingCopySince === undefined ? [] : [{ sessionId, since: rec.awaitingCopySince }]));
+  }
+
+  // The topic, the mode flag and the project of `from` go to `to` (a record is made when it has none), and so does
+  // its account unless `to` already names the one its window runs on; `from` loses the topic and the wait for a
+  // copy, so one topic never belongs to two sessions.
+  moveTopic(from: string, to: string): void {
+    const old = this.data[from];
+    if (!old) return;
+    const { topicId: _topic, awaitingCopySince: _since, ...rest } = old;
+    const next = this.data[to];
+    const account = next?.account ?? old.account;
+    this.data[to] = {
+      ...(next ?? { title: old.title }),
+      ...(old.topicId !== undefined ? { topicId: old.topicId } : {}),
+      project: old.project,
+      enabled: old.enabled,
+      ...(old.disabledByUser ? { disabledByUser: true } : {}),
+      ...(account ? { account } : {}),
+    };
+    this.data[from] = rest;
     this.save();
   }
 
