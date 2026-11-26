@@ -105,7 +105,8 @@ class Agent {
   private reopenCard = false;
   private replyTo: string | undefined;
   private texts: Entry[] = [];
-  private seen = false;
+  // Whether the agent was seen live: a new one from its start, a dormant one from its first event after the restart.
+  private seen: boolean;
   private shown = false;
   // The final version is sent: the card is closed.
   private sealed = false;
@@ -138,6 +139,8 @@ class Agent {
   ) {
     this.started = env.now();
     this.cardAgentId = id;
+    // A new agent is live from its file's appearance: its card goes out at the first scan, and its end counts.
+    this.seen = !dormant;
     this.tailer = new TranscriptTailer({
       path: join(dir, `agent-${id}.jsonl`),
       fromStart: !dormant,
@@ -260,9 +263,9 @@ class Agent {
     const stopped = this.status !== "running" && !waiting;
     const final = this.settled(this.env.now());
     // A running card's time goes on even while the agent writes nothing, as
-    // when it thinks for long, so the card shows it is alive; a waiting
-    // card's too.
-    if (!this.dirty && !final && (stopped || !this.shown)) return;
+    // when it thinks for long, so the card shows it is alive from its first
+    // scan; a waiting card's too.
+    if (!this.dirty && !final && stopped) return;
     if (!this.shown && !this.env.canStart()) return;
     // The final message comes in several records: wait until all are read.
     if (final ? !this.idle : this.lastSent !== undefined && this.env.now() - this.lastSent < this.env.sendEveryMs) return;

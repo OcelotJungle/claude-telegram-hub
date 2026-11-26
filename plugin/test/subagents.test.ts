@@ -400,6 +400,28 @@ describe("SubagentWatcher", () => {
     expect(s.cards.at(-1)).toMatchObject({ id: "a1-0", final: true, text: expect.stringContaining("⏹ 1 s · 1 action") });
   });
 
+  test("a new agent's card goes out at the first scan, before the agent writes anything", () => {
+    const s = setup();
+    s.w.start();
+    const write = s.agent("a1");
+    write(line({ type: "user", isSidechain: true, message: { role: "user", content: "Weigh the options" } }));
+    s.advance(SECOND);
+    expect(s.cards.map(plain)).toEqual([{ id: "a1-0", final: false, text: "🤖 Subagent\n⏳ 0 s · 0 actions" }]);
+    // While it thinks, its time goes on in place.
+    s.advance(SEND_EVERY_MS);
+    expect(plain(s.cards.at(-1))).toEqual({ id: "a1-0", final: false, text: "🤖 Subagent\n⏳ 3 s · 0 actions" });
+  });
+
+  test("a new agent stopped before it writes anything closes its card", () => {
+    const s = setup();
+    s.w.start();
+    s.agent("a1");
+    s.advance(SECOND);
+    s.w.taskStatus("a1", "killed");
+    s.advance(SECOND);
+    expect(s.cards.at(-1)).toMatchObject({ id: "a1-0", final: true, text: "🤖 Subagent\n⏹ 0 s · 0 actions" });
+  });
+
   test("a card is first sent only while allowed, then kept up to date", () => {
     let allowed = false;
     const s = setup({ canStart: () => allowed });

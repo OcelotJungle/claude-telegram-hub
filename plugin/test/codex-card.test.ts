@@ -107,6 +107,8 @@ describe("Executor cards", () => {
       attach(verb = "reply", workerExecutor = executor) { appendFileSync(agent, line(bash(`python -I "C:/Users/someone/.claude/tools/${workerExecutor}-run.py" ${verb} ${JOB} --prompt-file reply.md`))); },
       tick(ms = STEP) { now += ms; watcher.tick(); },
       last() { return cards.at(-1)?.text ?? ""; },
+      // The first line of an agent's latest card.
+      header(id: string) { return cards.filter(c => c.id === `${id}-0`).at(-1)?.text.split("\n")[0]; },
       agent() {
         const agents = field(watcher, "agents");
         const agent: unknown = agents instanceof Map ? agents.get("a1") : undefined;
@@ -745,13 +747,14 @@ describe("Executor cards", () => {
     const write = s.worker("a2", undefined, false);
     write(line({ type: "user", message: { content: `reply: ${JOB}` } }));
     s.tick();
-    expect(s.cards).toHaveLength(0);
+    // The worker's card is out at once, with no executor until one is certain.
+    expect(s.header("a2")).toBe("🤖 Subagent");
 
     s.stateFor("codex");
     s.stateFor("volunteer");
     write(line({ type: "user", message: { content: `attach: ${JOB}` } }));
     s.tick();
-    expect(s.cards).toHaveLength(0);
+    expect(s.header("a2")).toBe("🤖 Subagent");
 
     s.workerMeta("a2", "volunteer");
     s.tick();
@@ -763,7 +766,7 @@ describe("Executor cards", () => {
     const write = s.worker("a2", undefined, false);
     write(line({ type: "user", message: { content: `reply: ${JOB}` } }));
     s.tick();
-    expect(s.cards).toHaveLength(0);
+    expect(s.header("a2")).toBe("🤖 Subagent");
     s.stateFor("volunteer");
     write(line({ type: "user", message: { content: `attach: ${JOB}` } }));
     s.tick();

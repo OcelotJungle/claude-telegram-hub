@@ -64,7 +64,10 @@ Claude Code writes a subagent to `<transcript folder>/<sessionId>/subagents/agen
 (`completed` / `failed` / `killed`) and `<task-id>` = the agent id.
 
 - The plugin (`transcript/subagents.ts`) looks at the `subagents/` folder of the current session once a second,
-  tails new files (from the start: the file appears together with the agent) and builds the agent's **card**:
+  tails new files (from the start: the file appears together with the agent) and builds the agent's **card**. A new
+  agent's card goes out at the first scan after its file appears, as `⏳` with no texts, before the agent writes
+  anything (a model that thinks first, or a consultant that only answers, is visible from its launch); its run time
+  counts from that scan:
 
   ```
   🤖 Explore · sonnet · medium
