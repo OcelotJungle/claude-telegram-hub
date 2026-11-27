@@ -1,7 +1,7 @@
 import type { ChimeKind } from "../shared/chime.ts";
 import type { Logger } from "../shared/log.ts";
 import type { Language, Messages } from "../shared/i18n/index.ts";
-import type { ChannelMeta, HubToPlugin, PermissionBehavior } from "../shared/protocol.ts";
+import type { AskQuestion, ChannelMeta, HubToPlugin, PermissionBehavior } from "../shared/protocol.ts";
 import type { TranscriptEvent } from "../transcript/parse.ts";
 import type { Outgoing } from "../transcript/relay.ts";
 import type { Titles } from "../transcript/tail.ts";
@@ -254,6 +254,17 @@ export class PluginCore {
 
   async download(fileId: string): Promise<string> {
     return String(await this.client.request({ op: "download", fileId }, HUB_TELEGRAM_TIMEOUT_MS));
+  }
+
+  async ask(questions: AskQuestion[]): Promise<string> {
+    this.tailer?.pollNow();
+    this.flush(this.relay.textBeforeToolCall());
+    const key = String(await this.client.request({ op: "ask", questions }));
+    return `Asked in Telegram as question ${key}. Go on with work that does not depend on the answer; the answer arrives later as a telegram-hub message carrying the questions, options and choice. If you no longer need it, withdraw it with tg_withdraw.`;
+  }
+
+  async withdraw(key: string): Promise<string> {
+    return String(await this.client.request({ op: "withdraw", key }));
   }
 
   // Checks everything before sending anything, then hands the hub copies:

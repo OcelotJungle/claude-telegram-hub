@@ -223,7 +223,7 @@ does not let you tell this case from a failed send.
 ### 1. Group and bot
 
 Create a supergroup and turn on *Topics* in its settings. Add the bot there as an administrator with
-the *Manage topics* right. It is the same bot as in the official telegram plugin.
+the *Manage topics* and *Pin messages* rights (pins mark open non-blocking polls). It is the same bot as in the official telegram plugin.
 
 ### 2. Token and config.json
 

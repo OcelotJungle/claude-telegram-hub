@@ -19,6 +19,7 @@ import { saveRuns } from "../src/hub/exec-runs.ts";
 import { TelegramApi } from "../src/hub/telegram.ts";
 import { arr, field } from "../src/shared/guards.ts";
 import { PROTOCOL_VERSION } from "../src/shared/protocol.ts";
+import { askQuestions, askToolInputSchema, MAX_OPTIONS, MAX_QUESTIONS, MIN_OPTIONS, MIN_QUESTIONS } from "../src/shared/protocol-schema.ts";
 import { toTelegram } from "../src/shared/markdown.ts";
 import { notifies } from "../src/shared/notification.ts";
 import { FakeExec } from "./fake-exec.ts";
@@ -130,6 +131,7 @@ async function startHub(o: StartOptions = {}): Promise<void> {
     sessionsFile: join(dir, "sessions.json"),
     outboxFile: join(dir, "outbox.json"),
     cardsFile: join(dir, "cards.json"),
+    pollsFile: join(dir, "questions.json"),
     spoolDir: join(dir, "spool"),
     spoolScanMs: 50,
     filesDir: join(dir, "outbox-files"),
@@ -2321,6 +2323,38 @@ describe("session commands", () => {
     expect(fake.callsOf("editMessageText")).toEqual([...states.map(state => state.text), done].map(text => ({ chat_id: GROUP, message_id: startId, text })));
   });
 
+  test("a cleanup ends the session's non-blocking question and unpins it", async () => {
+    rig.answer("cleanup", rigOk({ session: SID, compacted: { tokensBefore: TOKENS_BEFORE, tokensAfter: TOKENS_AFTER }, backup: "backup", skillsRemoved: 0 }));
+    await start();
+    const a = await enabled(SID);
+    const asked = await req(a, { op: "ask", questions: [{ header: "Color", question: "Which color?", options: [{ label: "Red", description: "" }, { label: "Blue", description: "" }], multiSelect: false }] });
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1, WAIT_MS, "the pin");
+    const questionId = fake.callsOf("pinChatMessage")[0].message_id;
+    fake.pushUpdate(msg("/cleanup"));
+    await waitFor(() => edits().includes(en.cleanupDone({ before: "120k", after: "30k" })), WAIT_MS, "the outcome");
+    await waitFor(() => fake.callsOf("unpinChatMessage").some(c => c.message_id === questionId), WAIT_MS, "the unpin");
+    expect(fake.callsOf("editMessageText").some(c => c.message_id === questionId && String(c.text).includes(en.pollCancelled))).toBe(true);
+    await waitFor(() => arr(JSON.parse(readFileSync(join(dir, "questions.json"), "utf8"))).length === 0);
+    expect(JSON.parse(readFileSync(join(dir, "questions.json"), "utf8"))).toEqual([]);
+    expect(asked.ok).toBe(true);
+  });
+
+  test("cleanup drops a non-blocking answer still in its quiet window", async () => {
+    const clock = newClock();
+    rig.answer("cleanup", rigOk({ session: SID, compacted: { tokensBefore: TOKENS_BEFORE, tokensAfter: TOKENS_AFTER }, backup: "backup", skillsRemoved: 0 }));
+    await start({ timers: clock });
+    const a = await enabled(SID);
+    await req(a, { op: "ask", questions: [{ header: "Color", question: "Which color?", options: [{ label: "Red", description: "" }, { label: "Blue", description: "" }], multiSelect: false }] });
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    const questionId = fake.callsOf("pinChatMessage")[0].message_id;
+    fake.pushUpdate(topicMsg({ chatId: GROUP, threadId: TOPIC_ID, fromId: ME, text: "custom answer", extra: { reply_to_message: { message_id: questionId } } }));
+    await waitFor(() => hub.busy().includes("answer groups"));
+    fake.pushUpdate(msg("/cleanup"));
+    await waitFor(() => edits().includes(en.cleanupDone({ before: "120k", after: "30k" })));
+    expect(a.messages.some(message => message.type === "inbound" && message.content.includes("custom answer"))).toBe(false);
+    expect(hub.busy()).not.toContain("answer groups");
+  });
+
   test("a cleanup shows compaction and termination before its outcome", async () => {
     const stepped = steppedAnswer(rigOk({ session: SID, compacted: { tokensBefore: TOKENS_BEFORE, tokensAfter: TOKENS_AFTER }, backup: "backup", skillsRemoved: 0 }));
     rig.answer("cleanup", stepped.answer);
@@ -3130,6 +3164,8 @@ describe("holding across session actions", () => {
       messageIds: [],
       outcomes: [],
       taken: [],
+      blocking: true,
+      armed: false,
       done: false,
       resolve: decision => {
         decided = decision;
@@ -3902,7 +3938,7 @@ describe("questions", () => {
     ],
     multiSelect: false,
   };
-  const Q1_TEXT = "Color\nWhich color?\n\n1. Red — warm\n2. Blue";
+  const Q1_TEXT = "❓ Color\nWhich color?\n\n1. Red — warm\n2. Blue";
   const Q2 = {
     question: "What to add?",
     header: "Extras",
@@ -3935,6 +3971,626 @@ describe("questions", () => {
   };
   const edits = () => fake.callsOf("editMessageText");
 
+  test("non-blocking questions move their pin and unpin when answered", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1, Q2] });
+    const first = await shown();
+    const firstId = fake.lastMessageId;
+    expect(first.entities).toContainEqual({ type: "bold", offset: "❓ ".length, length: "Question 1 of 2: Color".length });
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    expect(fake.callsOf("pinChatMessage")[0]).toMatchObject({ chat_id: GROUP, message_id: firstId, disable_notification: true });
+    press(dataOf(first, 0), firstId);
+    const second = await shown(2);
+    const secondId = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("unpinChatMessage").length === 1);
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 2);
+    expect(fake.callsOf("pinChatMessage")[1]).toMatchObject({ message_id: secondId, disable_notification: true });
+    expect(fake.callsOf("unpinChatMessage")[0]).toMatchObject({ message_id: firstId });
+    press(dataOf(second, 0), secondId);
+    press(dataOf(second, 3), secondId);
+    await a.nextNew("inbound");
+    await waitFor(() => fake.callsOf("unpinChatMessage").length === 2);
+    expect(fake.callsOf("unpinChatMessage")[1]).toMatchObject({ message_id: secondId });
+  });
+
+  test("restart retries an earlier question's failed unpin and outcome edit", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1, Q2] });
+    const first = await shown();
+    const id = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    fake.failNext("unpinChatMessage", { code: 400, description: "temporary unpin failure" });
+    fake.failNext("editMessageText", { code: 400, description: "temporary edit failure" });
+    press(dataOf(first, 0), id);
+    await shown(2);
+    await waitFor(() => log.lines.some(line => line.includes("unpinning question") && line.includes("failed")));
+    await waitFor(() => log.lines.some(line => line.includes("editing question") && line.includes("failed")));
+    await hub.stop();
+    await startHub();
+    await waitFor(() => fake.callsOf("unpinChatMessage").filter(call => call.message_id === id).length >= 2);
+    await waitFor(() => fake.callsOf("editMessageText").filter(call => call.message_id === id).length >= 2);
+  });
+
+  test("permanently missing poll messages clear their saved effects", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    fake.failNext("unpinChatMessage", { code: 400, description: "Bad Request: message to unpin not found" });
+    fake.failNext("editMessageText", { code: 400, description: "Bad Request: message to edit not found" });
+    press(dataOf(question, 0), id);
+    await a.nextNew("inbound");
+    await waitFor(() => arr(JSON.parse(readFileSync(join(dir, "questions.json"), "utf8"))).length === 0);
+    await hub.stop();
+    await startHub();
+    expect(fake.callsOf("unpinChatMessage").filter(call => call.message_id === id)).toHaveLength(1);
+    expect(fake.callsOf("editMessageText").filter(call => call.message_id === id)).toHaveLength(1);
+  });
+
+  test("cancelling and withdrawing each unpin their question", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const first = await shown();
+    const firstId = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    press(dataOf(first, 2, 1), firstId);
+    await a.nextNew("inbound");
+    await waitFor(() => fake.callsOf("unpinChatMessage").length === 1);
+    expect(fake.callsOf("unpinChatMessage")[0].message_id).toBe(firstId);
+    const created = await req(a, { op: "ask", questions: [Q1] });
+    await shown(2);
+    const secondId = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 2);
+    expect((await req(a, { op: "withdraw", key: created.result })).ok).toBe(true);
+    await waitFor(() => fake.callsOf("unpinChatMessage").length === 2);
+    expect(fake.callsOf("unpinChatMessage")[1].message_id).toBe(secondId);
+  });
+
+  test("a failed pin leaves the poll answerable", async () => {
+    await startHub();
+    const a = await enabled("a");
+    fake.failNext("pinChatMessage", { code: 400, description: "Bad Request: not enough rights" });
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    await waitFor(() => log.lines.some(line => line.includes("pinning question") && line.includes("failed")));
+    press(dataOf(question, 0), id);
+    expect((await a.nextNew("inbound")).content).toContain("Answer: Red");
+  });
+
+  test("an answer during a pending pin unpins after the pin completes", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const release = fake.holdNext("pinChatMessage");
+    try {
+      await req(a, { op: "ask", questions: [Q1] });
+      // `polled`, not `shown`: the held pin keeps the hub busy, so it cannot settle; the pin call itself proves the message id is taken in.
+      const question = await polled();
+      const id = fake.lastMessageId;
+      await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+      press(dataOf(question, 0), id);
+      expect((await a.nextNew("inbound")).content).toContain("Answer: Red");
+      expect(fake.callsOf("unpinChatMessage")).toEqual([]);
+      release();
+      await waitFor(() => fake.callsOf("unpinChatMessage").some(call => call.message_id === id));
+    } finally {
+      release();
+    }
+  });
+
+  test("non-blocking questions return immediately and deliver the complete choice", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const res = await req(a, { op: "ask", questions: [Q1] });
+    expect(res.ok).toBe(true);
+    const message = await shown();
+    expect(message.text).toBe(`${Q1_TEXT}\n\n${en.pollNonBlocking}`);
+    press(dataOf(message, 1), fake.lastMessageId);
+    const answer = await a.nextNew("inbound");
+    expect(answer.content).toContain("Which color?");
+    expect(answer.content).toContain("Red: warm");
+    expect(answer.content).toContain("Blue:");
+    expect(answer.content).toContain("Answer: Blue");
+  });
+
+  test("ordinary and interrupt messages pass an open non-blocking poll; a reply answers it", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    const id = fake.lastMessageId;
+    say("ordinary");
+    expect((await a.nextNew("inbound")).content).toBe("ordinary");
+    say("!interrupt");
+    const interrupt = await a.nextNew("inbound");
+    expect(interrupt.content).toBe("interrupt");
+    expect(interrupt.interrupt).toBe(true);
+    say("Green", { reply_to_message: { message_id: id } });
+    expect((await a.nextNew("inbound")).content).toContain("Answer: Green");
+  });
+
+  test("own option arms a non-blocking poll and cancel reports a decline", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1, Q2] });
+    const first = await shown();
+    press(dataOf(first, 2), fake.lastMessageId);
+    await shown(2);
+    say("Green");
+    const second = await shown(3);
+    press(dataOf(second, 4, 1), fake.lastMessageId);
+    const answer = await a.nextNew("inbound");
+    expect(answer.content).toContain("declined");
+    expect(answer.content).toContain("Answer: Green");
+    expect(answer.content).toContain("What to add?");
+  });
+
+  test("withdrawal sends no answer and a new blocking poll leaves non-blocking polls open", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const created = await req(a, { op: "ask", questions: [Q1] });
+    const first = await shown();
+    const firstId = fake.lastMessageId;
+    const blocking = ask([Q1]);
+    const second = await shown(2);
+    const secondId = fake.lastMessageId;
+    const withdrawn = await req(a, { op: "withdraw", key: created.result });
+    expect(withdrawn.ok).toBe(true);
+    await waitFor(() => edits().some(e => e.message_id === firstId && String(e.text).includes(en.pollWithdrawn)));
+    expect(a.messages.filter(m => m.type === "inbound")).toEqual([]);
+    press(dataOf(second, 0), secondId);
+    expect(await blocking).toEqual({ decision: "allow", answers: { "Which color?": "Red" } });
+    expect(first.text).toContain(en.pollNonBlocking);
+  });
+
+  test("a non-blocking poll survives window close and hub restart", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const message = await shown();
+    const id = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    await waitFor(() => [...hub["polls"].values()].some(p => p.pinnedMessageId === id));
+    a.close();
+    await settle();
+    await hub.stop();
+    await startHub();
+    const next = await plugin("a");
+    press(dataOf(message, 0), id);
+    expect((await next.nextNew("inbound")).content).toContain("Answer: Red");
+    await waitFor(() => fake.callsOf("unpinChatMessage").some(call => call.message_id === id));
+    expect(fake.callsOf("pinChatMessage")).toHaveLength(1);
+  });
+
+  test("undelivered poll results survive restart and clear their taken reactions on delivery", async () => {
+    const rig = sessionRig();
+    const clock = newClock();
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run });
+    const a = await enabled("a");
+    const keys: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await req(a, { op: "ask", questions: [Q1] });
+      keys.push(String(res.result));
+    }
+    await waitFor(() => fake.callsOf("pinChatMessage").length === keys.length);
+    hub["beginEnding"]("a");
+    const polls = keys.map(key => must(hub["polls"].get(key)));
+    polls[0].answers[Q1.question] = "Red";
+    polls[0].taken.push(987);
+    await hub["finishPoll"](polls[0], { decision: "allow", answers: polls[0].answers }, "answered");
+    await hub["finishPoll"](polls[1], { decision: "deny", reason: "declined" }, "declined");
+    hub["reject"]({ id: `poll:${keys[2]}:0#0`, sessionId: "a", text: Q1_TEXT, silent: false }, "invalid");
+    hub["endSessionPolls"]("a", "topic deleted");
+    expect(a.messages.filter(m => m.type === "inbound")).toHaveLength(0);
+    expect(arr(JSON.parse(readFileSync(join(dir, "questions.json"), "utf8"))).filter(entry => field(entry, "kind") === "delivery")).toHaveLength(4);
+    await hub.stop();
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run });
+    const next = await plugin("a", "win-restarted");
+    await passReadyDelay(clock);
+    await waitFor(() => next.messages.filter(m => m.type === "inbound").length === keys.length);
+    const incoming = next.messages.filter(m => m.type === "inbound");
+    for (const key of keys) expect(incoming.some(m => m.type === "inbound" && m.meta.question_id === key)).toBe(true);
+    expect(incoming.some(m => m.type === "inbound" && m.content.includes("Answer: Red"))).toBe(true);
+    expect(incoming.some(m => m.type === "inbound" && m.content.includes("declined"))).toBe(true);
+    expect(incoming.some(m => m.type === "inbound" && m.content.includes("rejected (invalid)"))).toBe(true);
+    expect(incoming.some(m => m.type === "inbound" && m.content.includes("closed (topic deleted)"))).toBe(true);
+    await waitFor(() => fake.callsOf("setMessageReaction").some(c => c.message_id === 987 && arr(c.reaction).length === 0));
+    await waitFor(() => arr(JSON.parse(readFileSync(join(dir, "questions.json"), "utf8"))).length === 0);
+    expect(JSON.parse(readFileSync(join(dir, "questions.json"), "utf8"))).toEqual([]);
+  });
+
+  test("tg_ask fails and leaves no poll when its initial save fails", async () => {
+    await startHub();
+    const a = await enabled("a");
+    mkdirSync(join(dir, "questions.json.tmp"));
+    const result = await req(a, { op: "ask", questions: [Q1] });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("save");
+    expect(hub["polls"].size).toBe(0);
+    expect(fake.callsOf("sendMessage")).toHaveLength(0);
+  });
+
+  test("a saved question message is not sent again when its outbox item replays", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const result = await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    const count = fake.callsOf("sendMessage").length;
+    const key = String(result.result);
+    await hub["sendQuestion"](hub["requireApi"](), GROUP, "a", { id: `poll:${key}:0#0`, sessionId: "a", text: Q1_TEXT, silent: false }, key, 0);
+    expect(fake.callsOf("sendMessage")).toHaveLength(count);
+  });
+
+  test("restart restores an unrecorded pin and unpins an obsolete recorded pin", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const result = await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    const id = fake.lastMessageId;
+    const poll = must(hub["polls"].get(String(result.result)));
+    await waitFor(() => poll.pinnedMessageId === id);
+    await hub.stop();
+    const oldId = id - 1;
+    poll.pinnedMessageId = oldId;
+    hub["saveOpenPolls"]();
+    await startHub();
+    await waitFor(() => fake.callsOf("unpinChatMessage").some(c => c.message_id === oldId));
+    await waitFor(() => fake.callsOf("pinChatMessage").filter(c => c.message_id === id).length === 2);
+    await waitFor(() => must(hub["polls"].get(String(result.result))).pinnedMessageId === id);
+    expect(must(hub["polls"].get(String(result.result))).pinnedMessageId).toBe(id);
+  });
+
+  test("tg_ask tool schema and validation use the same question and option limits", () => {
+    const questions = askToolInputSchema.properties.questions;
+    const options = questions.items.properties.options;
+    expect([questions.minItems, questions.maxItems, options.minItems, options.maxItems]).toEqual([MIN_QUESTIONS, MAX_QUESTIONS, MIN_OPTIONS, MAX_OPTIONS]);
+    expect(askQuestions.safeParse([]).success).toBe(false);
+    expect(askQuestions.safeParse(Array.from({ length: MAX_QUESTIONS + 1 }, () => Q1)).success).toBe(false);
+    expect(askQuestions.safeParse([{ ...Q1, options: Q1.options.slice(0, MIN_OPTIONS - 1) }]).success).toBe(false);
+    expect(askQuestions.safeParse([{ ...Q1, options: Array.from({ length: MAX_OPTIONS + 1 }, () => Q1.options[0]) }]).success).toBe(false);
+  });
+
+  async function answerPreparationRace(blocking: boolean): Promise<void> {
+    await startHub();
+    const a = await enabled("a");
+    const answer = blocking ? ask([Q1, Q2]) : undefined;
+    if (!blocking) await req(a, { op: "ask", questions: [Q1, Q2] });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    let release = () => {};
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    let preparing = false;
+    const original = hub["fileMark"].bind(hub);
+    hub["fileMark"] = async (api, message) => {
+      preparing = true;
+      await waiting;
+      return original(api, message);
+    };
+    try {
+      const message = must(topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text: "late answer", extra: { reply_to_message: { message_id: id } } }).message);
+      const api = hub["requireApi"]();
+      const pending = hub["toPoll"](api, "a", message);
+      await waitFor(() => preparing);
+      await hub["onPollPress"](api, GROUP, { id: "race", data: dataOf(question, 0), messageId: id, fromId: ME });
+      release();
+      const ordinary = await pending;
+      expect(ordinary).toEqual(message);
+      await hub["deliver"](api, "a", must(ordinary));
+      expect((await a.nextNew("inbound")).content).toContain("late answer");
+      const second = await shown(2);
+      press(dataOf(second, 0), fake.lastMessageId);
+      press(dataOf(second, 3), fake.lastMessageId);
+      if (answer) expect(await answer).toMatchObject({ decision: "allow", answers: { [Q2.question]: "Cheese" } });
+      else expect((await a.nextNew("inbound")).content).toContain("Answer: Cheese");
+    } finally {
+      release();
+    }
+  }
+
+  test("a blocking poll does not consume an answer prepared for its previous question", async () => {
+    await answerPreparationRace(true);
+  });
+
+  test("a non-blocking poll does not consume an answer prepared for its previous question", async () => {
+    await answerPreparationRace(false);
+  });
+
+  test("a plain message after a reply reaches the agent separately", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    say("first", { reply_to_message: { message_id: fake.lastMessageId } });
+    say("second");
+    await waitFor(() => a.messages.filter(m => m.type === "inbound").length === 2);
+    const contents = a.messages.filter(m => m.type === "inbound").map(m => m.content);
+    expect(contents).toContain("second");
+    expect(contents.some(content => content.includes("Answer: first") && !content.includes("second"))).toBe(true);
+  });
+
+  test("an album replying to a question remains one custom answer", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    const id = fake.lastMessageId;
+    say("first", { reply_to_message: { message_id: id }, media_group_id: "album", document: { file_id: "D1", file_unique_id: "d1", file_name: "one.txt" } });
+    say(undefined, { media_group_id: "album", document: { file_id: "D2", file_unique_id: "d2", file_name: "two.txt" } });
+    const answer = await a.nextNew("inbound");
+    expect(answer.content).toContain("Answer: first");
+    expect(answer.content).toContain("one.txt");
+    expect(answer.content).toContain("two.txt");
+  });
+
+  test("own option on a blocking poll disarms the non-blocking poll", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const nonblocking = await shown();
+    press(dataOf(nonblocking, 2), fake.lastMessageId);
+    await shown(2);
+    const answer = ask([Q2]);
+    const blocking = await shown(3);
+    press(dataOf(blocking, 4), fake.lastMessageId);
+    await shown(4);
+    say("custom");
+    expect(await answer).toEqual({ decision: "allow", answers: { [Q2.question]: "custom" } });
+    expect(a.messages.filter(m => m.type === "inbound")).toEqual([]);
+    press(dataOf(nonblocking, 0), Number(field(fake.callsOf("pinChatMessage")[0], "message_id")));
+    expect((await a.nextNew("inbound")).content).toContain("Answer: Red");
+  });
+
+  test("withdrawing answers while the Telegram edit is still pending", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const created = await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    const release = fake.holdNext("editMessageText");
+    try {
+      const result = await req(a, { op: "withdraw", key: created.result });
+      expect(result.ok).toBe(true);
+      await waitFor(() => fake.callsOf("editMessageText").length === 1);
+    } finally { release(); }
+  });
+
+  test("a corrupt questions file is preserved before new questions are saved", async () => {
+    writeFileSync(join(dir, "questions.json"), "invalid saved data");
+    await startHub();
+    expect(readFileSync(join(dir, "questions.json.bad"), "utf8")).toBe("invalid saved data");
+    expect(log.lines.some(line => line.includes("questions file") && line.includes("unreadable"))).toBe(true);
+    const a = await enabled("a");
+    expect((await req(a, { op: "ask", questions: [Q1] })).ok).toBe(true);
+    expect(readFileSync(join(dir, "questions.json.bad"), "utf8")).toBe("invalid saved data");
+  });
+
+  test("a restart completes a failed unpin and outcome edit", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    await settle();
+    fake.failNext("unpinChatMessage", { code: 400, description: "cannot unpin" });
+    fake.failNext("editMessageText", { code: 400, description: "cannot edit" });
+    press(dataOf(question, 0), id);
+    await a.nextNew("inbound");
+    await waitFor(() => log.lines.some(line => line.includes("editing question") && line.includes("failed")));
+    expect(readFileSync(join(dir, "questions.json"), "utf8")).toContain('"effects"');
+    await hub.stop();
+    await startHub();
+    await waitFor(() => fake.callsOf("unpinChatMessage").filter(c => c.message_id === id).length === 2);
+    await waitFor(() => fake.callsOf("editMessageText").filter(c => c.message_id === id).length === 2);
+    await waitFor(() => !readFileSync(join(dir, "questions.json"), "utf8").includes('"effects"'));
+  });
+
+  test("stopping takes a custom answer still in its quiet window", async () => {
+    const clock = newClock();
+    const rig = sessionRig();
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run });
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    const id = fake.lastMessageId;
+    a.close();
+    await waitFor(() => !hub.isConnected("a"));
+    say("saved answer", { reply_to_message: { message_id: id } });
+    await waitFor(() => hub.busy().includes("answer groups"));
+    await hub.stop();
+    expect(readFileSync(join(dir, "questions.json"), "utf8")).toContain("Answer: saved answer");
+    expect(rig.calls.filter(call => call.sub === "run")).toHaveLength(0);
+  });
+
+  test("a saved answer waits for a reconnect during the shared startup grace", async () => {
+    const rig = sessionRig();
+    const clock = newClock();
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run, execGraceMs: LONG_GRACE_MS });
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    a.close();
+    await waitFor(() => !hub.isConnected("a"));
+    press(dataOf(question, 0), id);
+    await waitFor(() => readFileSync(join(dir, "questions.json"), "utf8").includes("Answer: Red"));
+    await hub.stop();
+    const launches = rig.calls.filter(call => call.sub === "run").length;
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run, execGraceMs: LONG_GRACE_MS });
+    const next = await plugin("a", "reconnected");
+    await passReadyDelay(clock);
+    expect((await next.next("inbound")).content).toContain("Answer: Red");
+    expect(rig.calls.filter(call => call.sub === "run")).toHaveLength(launches);
+  });
+
+  test("an answer given during the startup grace waits for the window instead of launching one", async () => {
+    const rig = sessionRig();
+    const clock = newClock();
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run, execGraceMs: LONG_GRACE_MS });
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    a.close();
+    await waitFor(() => !hub.isConnected("a"));
+    await hub.stop();
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run, execGraceMs: LONG_GRACE_MS });
+    press(dataOf(question, 0), id);
+    await waitFor(() => readFileSync(join(dir, "questions.json"), "utf8").includes("Answer: Red"));
+    await settle();
+    expect(rig.calls.filter(call => call.sub === "run")).toHaveLength(0);
+    const next = await plugin("a", "reconnected");
+    await passReadyDelay(clock);
+    expect((await next.next("inbound")).content).toContain("Answer: Red");
+    expect(rig.calls.filter(call => call.sub === "run")).toHaveLength(0);
+  });
+
+  test("a dropped socket send keeps the answer for the next connection", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const socket = must([...hub["conns"]].find(ws => ws.data.sessionId === "a"));
+    const send = socket.send;
+    try {
+      socket.send = () => 0;
+      press(dataOf(question, 0), fake.lastMessageId);
+      await waitFor(() => readFileSync(join(dir, "questions.json"), "utf8").includes("Answer: Red"));
+    } finally { socket.send = send; }
+    a.close();
+    await waitFor(() => !hub.isConnected("a"));
+    const next = await plugin("a", "next-window");
+    expect((await next.next("inbound")).content).toContain("Answer: Red");
+  });
+
+  test("a dropped poll result launches the session when its last window closes", async () => {
+    const rig = sessionRig();
+    const clock = newClock();
+    await startHub({ timers: clock, findRig: () => "rig-file", runRig: rig.run, execGraceMs: LONG_GRACE_MS });
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const socket = must([...hub["conns"]].find(ws => ws.data.sessionId === "a"));
+    const send = socket.send;
+    try {
+      socket.send = () => 0;
+      press(dataOf(question, 0), fake.lastMessageId);
+      await waitFor(() => readFileSync(join(dir, "questions.json"), "utf8").includes("Answer: Red"));
+    } finally { socket.send = send; }
+    a.close();
+    await waitFor(() => rig.calls.some(call => call.sub === "run"));
+  });
+
+  test("idle exit waits for a poll's pending unpin", async () => {
+    const clock = newClock();
+    await startHub({ timers: clock, idleMs: IDLE_MS });
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    const release = fake.holdNext("unpinChatMessage");
+    try {
+      press(dataOf(question, 0), fake.lastMessageId);
+      await a.nextNew("inbound");
+      await waitFor(() => fake.callsOf("unpinChatMessage").length === 1);
+      a.close();
+      await waitFor(() => !hub.isConnected("a"));
+      await clock.advance(IDLE_MS);
+      expect(exited).toBe(false);
+    } finally { release(); }
+    await waitFor(() => exited);
+  });
+
+  test("a poll answer held after a failed launch reaches the next window", async () => {
+    const rig = sessionRig();
+    rig.answer("run", rigRefused("session-unknown", "cannot start"));
+    await startHub({ findRig: () => "rig-file", runRig: rig.run });
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    a.close();
+    await waitFor(() => !hub.isConnected("a"));
+    press(dataOf(question, 0), id);
+    await waitFor(() => rig.calls.some(call => call.sub === "run"));
+    await waitFor(() => log.lines.some(line => line.includes("cannot start")));
+    const next = await plugin("a", "after-failure");
+    expect((await next.next("inbound")).content).toContain("Answer: Red");
+  });
+
+  test("withdrawal unpins the old question while the next question is still sending", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const created = await req(a, { op: "ask", questions: [Q1, Q2] });
+    const first = await shown();
+    const id = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").some(c => c.message_id === id));
+    await settle();
+    const release = fake.holdNext("sendMessage");
+    try {
+      press(dataOf(first, 0), id);
+      await polled(2);
+      expect((await req(a, { op: "withdraw", key: created.result })).ok).toBe(true);
+      await waitFor(() => fake.callsOf("unpinChatMessage").some(c => c.message_id === id));
+    } finally { release(); }
+  });
+
+  test("withdrawal unpins the recorded old pin and a pending new pin", async () => {
+    await startHub();
+    const a = await enabled("a");
+    const created = await req(a, { op: "ask", questions: [Q1, Q2] });
+    const first = await shown();
+    const oldId = fake.lastMessageId;
+    await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    await settle();
+    fake.failNext("unpinChatMessage", { code: 400, description: "cannot unpin yet" });
+    const release = fake.holdNext("pinChatMessage");
+    try {
+      press(dataOf(first, 0), oldId);
+      await polled(2);
+      await waitFor(() => fake.callsOf("pinChatMessage").length === 2);
+      const newId = fake.lastMessageId;
+      expect((await req(a, { op: "withdraw", key: created.result })).ok).toBe(true);
+      release();
+      await waitFor(() => fake.callsOf("unpinChatMessage").filter(c => c.message_id === oldId).length === 2);
+      await waitFor(() => fake.callsOf("unpinChatMessage").some(c => c.message_id === newId));
+    } finally { release(); }
+  });
+
+  test("a topic deleted by hand closes its non-blocking question and tells the agent", async () => {
+    await startHub();
+    const a = await enabled("a");
+    await req(a, { op: "ask", questions: [Q1] });
+    await shown();
+    fake.deleteTopic(100);
+    a.send({ type: "send", id: "x1", text: "still here", notify: false });
+    const closed = await a.nextNew("inbound");
+    expect(closed.content).toContain("closed (its Telegram topic was deleted)");
+    expect(closed.content).toContain("Which color?");
+    await waitFor(() => fake.texts().some(t => t.text === "still here" && t.message_thread_id === 101));
+    // The question is closed: a plain message in the new topic goes to the agent as itself.
+    fake.pushUpdate(topicMsg({ chatId: GROUP, threadId: 101, fromId: ME, text: "Green" }));
+    expect((await a.nextNew("inbound")).content).toBe("Green");
+  });
+
+  test("a rejected non-blocking question reports the error to the agent", async () => {
+    await startHub();
+    const a = await enabled("a");
+    fake.failNext("sendMessage", { code: 400, description: "Bad Request: invalid question" });
+    fake.failNext("sendMessage", { code: 400, description: "Bad Request: invalid question" });
+    expect((await req(a, { op: "ask", questions: [Q1] })).ok).toBe(true);
+    // `next`, not `nextNew`: the hub may report the rejection before the ask request is answered.
+    const answer = await a.next("inbound");
+    expect(answer.content).toContain("rejected");
+    expect(answer.content).toContain("invalid question");
+    expect(answer.content).toContain("Which color?");
+    await waitFor(() => !readFileSync(join(dir, "questions.json"), "utf8").includes('"effects"'));
+  });
+
   test("a single choice is answered by its button, and the message shows the answer instead of the buttons", async () => {
     await startHub();
     await enabled("a");
@@ -3942,6 +4598,7 @@ describe("questions", () => {
     const msg = await polled();
     const id = fake.lastMessageId;
     expect(msg.text).toBe(Q1_TEXT);
+    expect(msg.entities).toContainEqual({ type: "bold", offset: "❓ ".length, length: "Color".length });
     expect(fake.texts()[0].disable_notification).toBe(false);
     expect(keys(msg)).toEqual([["1. Red"], ["2. Blue"], ["✏️ Own option", "✖️ Cancel"]]);
     press(dataOf(msg, 1), id);
@@ -3950,6 +4607,8 @@ describe("questions", () => {
     expect(edit).toMatchObject({ message_id: id, text: `${Q1_TEXT}\n\n✅ Blue` });
     expect(edit.reply_markup).toBeUndefined();
     await waitFor(() => fake.callsOf("answerCallbackQuery").length === 1);
+    expect(fake.callsOf("pinChatMessage")).toEqual([]);
+    expect(fake.callsOf("unpinChatMessage")).toEqual([]);
   });
 
   test("the window relays the text written before the call first, and the poll goes after it", async () => {
@@ -4009,7 +4668,7 @@ describe("questions", () => {
     const id = fake.lastMessageId;
     expect(fake.callsOf("sendMessage")).toHaveLength(1);
     expect(String(msg.text).length).toBeLessThanOrEqual(TELEGRAM_LIMIT);
-    expect(String(msg.text).startsWith("\u0414\u043b\u0438\u043d\u043d\u044b\u0439\n\u041e\u0447\u0435\u043d\u044c \u0434\u043b\u0438\u043d\u043d\u044b\u0439 \u0432\u043e\u043f\u0440\u043e\u0441")).toBe(true);
+    expect(String(msg.text).startsWith("❓ \u0414\u043b\u0438\u043d\u043d\u044b\u0439\n\u041e\u0447\u0435\u043d\u044c \u0434\u043b\u0438\u043d\u043d\u044b\u0439 \u0432\u043e\u043f\u0440\u043e\u0441")).toBe(true);
     expect(keys(msg)[0]).toEqual(["1. \u0414\u0430"]);
     press(dataOf(msg, 0), id);
     expect(await answer).toEqual({ decision: "allow", answers: { [question]: "\u0414\u0430" } });
@@ -4031,7 +4690,7 @@ describe("questions", () => {
     press(dataOf(msg, 0), id);
     press(dataOf(msg, 2), id);
     const toggled = await waitFor(() => edits()[1]);
-    expect(toggled.text).toBe("Extras\nWhat to add?\n\n1. Cheese\n2. Onion\n3. Pepper");
+    expect(toggled.text).toBe("❓ Extras\nWhat to add?\n\n1. Cheese\n2. Onion\n3. Pepper");
     expect(keys(toggled).slice(0, 3)).toEqual([["☑️ 1. Cheese"], ["2. Onion"], ["☑️ 3. Pepper"]]);
     press(dataOf(msg, 3), id);
     expect(await answer).toEqual({ decision: "allow", answers: { "What to add?": "Cheese, Pepper" } });
@@ -4197,10 +4856,10 @@ describe("questions", () => {
     const answer = ask([Q1, Q2]);
     const first = await polled();
     const firstId = fake.lastMessageId;
-    expect(String(first.text).startsWith("Question 1 of 2: Color\nWhich color?")).toBe(true);
+    expect(String(first.text).startsWith("❓ Question 1 of 2: Color\nWhich color?")).toBe(true);
     press(dataOf(first, 0), firstId);
     const second = await polled(2);
-    expect(String(second.text).startsWith("Question 2 of 2: Extras\n")).toBe(true);
+    expect(String(second.text).startsWith("❓ Question 2 of 2: Extras\n")).toBe(true);
     press(dataOf(first, 1), firstId);
     await waitFor(() => fake.callsOf("answerCallbackQuery").some(c => c.text === en.pollStale));
     press(dataOf(second, 1), fake.lastMessageId);

@@ -78,6 +78,10 @@ export function isThreadNotFound(e: unknown): boolean {
   return e instanceof TelegramError && e.code === 400 && /thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/i.test(e.description);
 }
 
+export function isPermanentMessageEffectError(e: unknown): boolean {
+  return isThreadNotFound(e) || e instanceof TelegramError && e.code === 400 && /message is not modified|message to edit not found|message can't be edited|message to unpin not found|message not found|chat not found/i.test(e.description);
+}
+
 // A request body: JSON params, or a multipart form built anew for each attempt.
 type Body = object | (() => FormData);
 
@@ -122,6 +126,8 @@ const PACED: Record<string, Priority> = {
   editMessageReplyMarkup: "edit",
   deleteMessage: "edit",
   editForumTopic: "edit",
+  pinChatMessage: "edit",
+  unpinChatMessage: "edit",
 };
 
 export class TelegramApi {
@@ -257,6 +263,14 @@ export class TelegramApi {
 
   removeKeyboard(chatId: string, messageId: number): Promise<unknown> {
     return this.call("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId }, z.unknown());
+  }
+
+  pinMessage(chatId: string, messageId: number): Promise<unknown> {
+    return this.call("pinChatMessage", { chat_id: chatId, message_id: messageId, disable_notification: true }, z.unknown());
+  }
+
+  unpinMessage(chatId: string, messageId: number): Promise<unknown> {
+    return this.call("unpinChatMessage", { chat_id: chatId, message_id: messageId }, z.unknown());
   }
 
   deleteMessage(chatId: string, messageId: number): Promise<unknown> {

@@ -702,7 +702,7 @@ describe("PluginCore", () => {
       body: JSON.stringify({ messagingSocket: "pipe-1", session_id: SID, tool_input: { questions: [question] } }),
     }).then(r => r.json());
     await waitFor(() => sent().length === 2, 3000, "the text and the poll");
-    expect(sent().map(m => m.text)).toEqual(["\u0421\u043f\u0440\u043e\u0448\u0443 \u043f\u0440\u043e \u0446\u0432\u0435\u0442", "\u0426\u0432\u0435\u0442\n\u041a\u0430\u043a\u043e\u0439 \u0446\u0432\u0435\u0442?\n\n1. \u041a\u0440\u0430\u0441\u043d\u044b\u0439\n2. \u0421\u0438\u043d\u0438\u0439"]);
+    expect(sent().map(m => m.text)).toEqual(["\u0421\u043f\u0440\u043e\u0448\u0443 \u043f\u0440\u043e \u0446\u0432\u0435\u0442", "\u2753 \u0426\u0432\u0435\u0442\n\u041a\u0430\u043a\u043e\u0439 \u0446\u0432\u0435\u0442?\n\n1. \u041a\u0440\u0430\u0441\u043d\u044b\u0439\n2. \u0421\u0438\u043d\u0438\u0439"]);
     fake.pushUpdate(topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text: "\u0437\u0435\u043b\u0451\u043d\u044b\u0439" }));
     expect(await answer).toEqual({ decision: "allow", answers: { "\u041a\u0430\u043a\u043e\u0439 \u0446\u0432\u0435\u0442?": "\u0437\u0435\u043b\u0451\u043d\u044b\u0439" } });
   });
@@ -954,6 +954,16 @@ describe("a turn ended by a failed connection to the API", () => {
     await waitFor(() => sent().length === 1, 3000, "new turn");
     expect(channel).toEqual([]);
   });
+});
+
+test("tg_ask relays prior text before the question and returns its id", async () => {
+  const c = await enabledCore();
+  append(assistantText("An explanation", "tool_use", "ask-text"));
+  const result = await c.ask([{ header: "Color", question: "Which color?", options: [{ label: "Red", description: "warm" }, { label: "Blue", description: "cool" }], multiSelect: false }]);
+  expect(result).toContain("Asked in Telegram as question");
+  await waitFor(() => sent().length === 2, 3000, "the explanation and question");
+  expect(sent()[0].text).toBe("An explanation");
+  expect(sent()[1].text).toContain(en.pollNonBlocking);
 });
 
 describe("tg_send_file", () => {

@@ -9,6 +9,7 @@ import { z } from "zod";
 import { version } from "../../package.json";
 import { hubPort, isServiceManaged, paths } from "../shared/config.ts";
 import { createLogger } from "../shared/log.ts";
+import { askQuestions, askToolInputSchema } from "../shared/protocol-schema.ts";
 import { spawnHubDetached } from "./hub-client.ts";
 import { sendInterrupt } from "./interrupt.ts";
 import { PluginCore } from "./plugin.ts";
@@ -34,6 +35,7 @@ const INSTRUCTIONS = [
   "Whether the last text of a turn comes with a notification, and whether the terminal plays a sound, is decided automatically when the turn ends. Do not call anything for it and do not mention it: just write your answer.",
   "",
   "While the mode is on, AskUserQuestion is asked in the topic, and text you write in the same step as the AskUserQuestion call reaches the topic only after the user answers. To explain something before asking, write the explanation, call tg_before_question, and call AskUserQuestion in the next step, not in the same one.",
+  "tg_ask asks the same kind of questions without waiting: use it when you have work that does not depend on the answer, and AskUserQuestion when you cannot go on without it. Text written before tg_ask reaches the topic first, so it needs no tg_before_question. The answer arrives later as a telegram-hub message with the question id, the questions, their options and the choice; do only independent work until then. Withdraw a question you no longer need with tg_withdraw.",
   "",
   "To show the user a file in Telegram — a screenshot, a chart, a log — call tg_send_file with its path; several paths make an album. Text you wrote before the call arrives first. It works whenever the session has a topic, even with the mode off, so you can send a file the user asked for from the terminal.",
   "",
@@ -109,6 +111,12 @@ mcp.setNotificationHandler(
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
+      name: "tg_ask",
+      description: "Ask questions in the session's Telegram topic without waiting for the answer. Same questions as AskUserQuestion. Returns the question id at once; the answer arrives later as a telegram-hub message carrying the questions, options and choice. Text written before the call reaches the topic first.",
+      inputSchema: askToolInputSchema,
+    },
+    { name: "tg_withdraw", description: "Withdraw an open tg_ask question of this session by its id: its buttons go and no answer will come.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+    {
       name: "tg_enable",
       description: "Turn Telegram mode on for this session: creates the session topic on first use (or reuses it) and starts relaying your text output there.",
       inputSchema: { type: "object", properties: {} },
@@ -154,6 +162,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
   try {
     if (!core) throw new Error("CLAUDE_CODE_SESSION_ID is not set in this window, telegram-hub cannot identify the session");
     switch (req.params.name) {
+      case "tg_ask":
+        return text(await core.ask(askQuestions.parse(args.questions)));
+      case "tg_withdraw":
+        if (typeof args.id !== "string") throw new Error("id is required");
+        return text(await core.withdraw(args.id));
       case "tg_enable":
         return text(await core.enable());
       case "tg_disable":

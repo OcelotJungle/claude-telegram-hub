@@ -18,7 +18,7 @@ export type ChannelMeta = Record<string, string>;
 export type QueuedFile = { path: string; name: string; size: number };
 
 // What a plugin asks the hub to do; the hub answers with a res message.
-export type HubRequest = { op: "enable"; title: string } | { op: "disable" } | { op: "download"; fileId: string };
+export type HubRequest = { op: "enable"; title: string } | { op: "disable" } | { op: "download"; fileId: string } | { op: "ask"; questions: AskQuestion[] } | { op: "withdraw"; key: string };
 // The result of enable.
 export type EnableResult = { topicTitle: string; created: boolean };
 

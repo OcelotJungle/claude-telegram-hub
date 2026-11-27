@@ -97,7 +97,7 @@ test("a window talks to Telegram through a hub it started itself", async () => {
   expect(instructions).toContain("typing in the terminal does not turn it off");
 
   const { tools } = await client.listTools();
-  expect(tools.map(t => t.name).sort()).toEqual(["download_attachment", "tg_before_question", "tg_disable", "tg_enable", "tg_send_file"]);
+  expect(tools.map(t => t.name).sort()).toEqual(["download_attachment", "tg_ask", "tg_before_question", "tg_disable", "tg_enable", "tg_send_file", "tg_withdraw"]);
   // The separator before a question only answers.
   const separator = CallToolResultSchema.parse(await client.callTool({ name: "tg_before_question", arguments: {} }));
   expect(separator.isError).toBeFalsy();

@@ -7,7 +7,36 @@ import { z } from "zod";
 import { entitySchema } from "./markdown.ts";
 import { LANGUAGES } from "./protocol.ts";
 
+export const MIN_QUESTIONS = 1;
+export const MAX_QUESTIONS = 4;
+export const MIN_OPTIONS = 2;
+export const MAX_OPTIONS = 4;
+export const askToolInputSchema = {
+  type: "object",
+  properties: {
+    questions: {
+      type: "array", minItems: MIN_QUESTIONS, maxItems: MAX_QUESTIONS,
+      items: {
+        type: "object",
+        properties: {
+          question: { type: "string" }, header: { type: "string" }, multiSelect: { type: "boolean" },
+          options: {
+            type: "array", minItems: MIN_OPTIONS, maxItems: MAX_OPTIONS,
+            items: { type: "object", properties: { label: { type: "string" }, description: { type: "string" }, preview: { type: "string" } }, required: ["label", "description"] },
+          },
+        },
+        required: ["question", "header", "options", "multiSelect"],
+      },
+    },
+  },
+  required: ["questions"],
+} as const;
 const queuedFile: z.ZodType<QueuedFile> = z.object({ path: z.string(), name: z.string(), size: z.number() });
+const questionOption = z.object({ label: z.string(), description: z.string(), preview: z.string().optional() });
+const questionFields = { question: z.string(), header: z.string(), multiSelect: z.boolean().catch(false) };
+export const askQuestions: z.ZodType<AskQuestion[]> = z.array(z.object({
+  ...questionFields, options: z.array(questionOption).min(MIN_OPTIONS).max(MAX_OPTIONS),
+})).min(MIN_QUESTIONS).max(MAX_QUESTIONS);
 
 export const sendFilesMessage = z.object({
   type: z.literal("sendFiles"),
@@ -27,6 +56,8 @@ export const pluginToHub: z.ZodType<PluginToHub> = z.union([
   z.object({ type: z.literal("req"), id: z.string(), op: z.literal("enable"), title: z.string() }),
   z.object({ type: z.literal("req"), id: z.string(), op: z.literal("disable") }),
   z.object({ type: z.literal("req"), id: z.string(), op: z.literal("download"), fileId: z.string() }),
+  z.object({ type: z.literal("req"), id: z.string(), op: z.literal("ask"), questions: askQuestions }),
+  z.object({ type: z.literal("req"), id: z.string(), op: z.literal("withdraw"), key: z.string() }),
   sendMessage,
   sendFilesMessage,
   z.object({ type: z.literal("permission"), requestId: z.string().optional(), toolName: z.string(), description: z.string(), inputPreview: z.string().optional() }),
@@ -74,10 +105,8 @@ export const turnFailedBody: z.ZodType<TurnFailedBody> = z.object({
 });
 
 const askQuestion: z.ZodType<AskQuestion> = z.object({
-  question: z.string(),
-  header: z.string(),
-  options: z.array(z.object({ label: z.string(), description: z.string(), preview: z.string().optional() })).min(1),
-  multiSelect: z.boolean().catch(false),
+  ...questionFields,
+  options: z.array(questionOption).min(1),
 });
 
 export const questionBody: z.ZodType<QuestionBody> = z.object({

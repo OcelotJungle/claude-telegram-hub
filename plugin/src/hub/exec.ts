@@ -23,6 +23,7 @@ import { catalogOf } from "../shared/i18n/index.ts";
 import { literal } from "../shared/markdown.ts";
 import { PLATFORM } from "../shared/platform.ts";
 import { renderRigLine, renderRigLines } from "./rig-output.ts";
+import { StartGrace } from "./start-grace.ts";
 
 // What a run shows: its lines, and whether they start at the beginning of its output.
 type Shown = { lines: string[]; whole: boolean };
@@ -94,6 +95,7 @@ export type ExecDeps = {
   // How long after the start windows get to reconnect before results of runs
   // that ended meanwhile go on without them; none when not given.
   graceMs?: number;
+  startGrace?: StartGrace;
   log: Logger;
   machineCard?(run: ExecRun, text: string, final: boolean, kind: MessageKind, buttons?: Button[][]): void;
   // As sendFile, for a rig run.
@@ -128,17 +130,16 @@ export class Execs {
   // Runs that ended at start or in its grace with no window: their results
   // wait for the windows to reconnect, then for sweep().
   private deferred = new Set<string>();
-  private deferUntil = 0;
+  private grace: StartGrace;
   // Runs whose start is in flight.
   private launching = new Set<string>();
-  private sweepTimer: ReturnType<typeof setTimeout> | undefined;
   // Runs the user asked to stop: the timer of the hub's one second stop request (cleared when the run ends).
   private stopTimers = new Map<string, ReturnType<typeof setTimeout>>();
   // Resolves when the manager stops, so a read waiting in rig is let go of at once.
   private abandon: Promise<"abandoned"> = new Promise(() => {});
   private abandonNow: () => void = () => {};
 
-  constructor(private deps: ExecDeps) {}
+  constructor(private deps: ExecDeps) { this.grace = deps.startGrace ?? new StartGrace(deps.timers); }
 
   start(): void {
     this.stopped = false;
@@ -159,8 +160,7 @@ export class Execs {
     this.repeaters.push(this.deps.timers.setRepeat(() => this.poll(), this.deps.checkMs));
     this.repeaters.push(this.deps.timers.setRepeat(() => this.editCards(), this.deps.cardMs));
     const grace = this.deps.graceMs ?? 0;
-    this.deferUntil = this.deps.timers.now() + grace;
-    this.sweepTimer = this.deps.timers.setTimer(() => this.sweep(), grace);
+    this.grace.start(grace, () => this.sweep());
     // At once: a run that ended while no hub watched is found now. Its result is not reported yet: a window
     // about to reconnect gets it.
     this.poll();
@@ -185,7 +185,7 @@ export class Execs {
     this.stopTimers.clear();
     for (const t of this.repeaters) this.deps.timers.clearTimer(t);
     this.repeaters = [];
-    if (this.sweepTimer !== undefined) this.deps.timers.clearTimer(this.sweepTimer);
+    if (!this.deps.startGrace) this.grace.stop();
   }
 
   // A run still starting counts: it is about to run, so the hub must not go idle under it.
@@ -512,7 +512,7 @@ export class Execs {
     // In the start's grace a session without a window may be reconnecting:
     // reporting now would launch a second copy of it or say "not delivered".
     if (rec.shell === "rig") return;
-    const inGrace = this.deps.timers.now() < this.deferUntil && (rec.sessionId === undefined || !this.deps.hasWindow(rec.sessionId));
+    const inGrace = this.grace.active() && (rec.sessionId === undefined || !this.deps.hasWindow(rec.sessionId));
     if (inGrace) this.deferred.add(rec.id);
     else this.report(rec);
   }

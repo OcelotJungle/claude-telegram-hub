@@ -24,6 +24,9 @@ export const CANCEL_REASON = "The user cancelled the question in Telegram. Do no
 // Each shown question has its message id once sent and its outcome line
 // once answered; an outcome set before the send goes with the send.
 export type Poll = {
+  blocking: boolean;
+  armed: boolean;
+  pinnedMessageId?: number;
   key: string;
   sessionId: string;
   questions: AskQuestion[];
@@ -38,6 +41,17 @@ export type Poll = {
   resolve(d: QuestionDecision): void;
 };
 
+// The agent receives the complete context even after its conversation is compacted.
+export function pollMessage(p: Poll, status: "answered" | "declined" | "rejected" | "closed", reason?: string): string {
+  const lines = [`Telegram question ${p.key}: ${status}${reason ? ` (${reason})` : ""}.`];
+  for (const q of p.questions) {
+    lines.push(`\n${q.header}\n${q.question}`);
+    for (const option of q.options) lines.push(`- ${option.label}: ${option.description}`);
+    if (Object.hasOwn(p.answers, q.question)) lines.push(`Answer: ${p.answers[q.question]}`);
+  }
+  return lines.join("\n");
+}
+
 export type PollAction = number | "done" | "custom" | "cancel";
 export type PollPress = { key: string; index: number; action: PollAction };
 
@@ -51,11 +65,11 @@ export function questionText(m: Messages, questions: AskQuestion[], i: number): 
 function build(m: Messages, questions: AskQuestion[], i: number, previews: boolean): Formatted {
   const q = questions[i];
   const entities: Entity[] = [];
-  let text = "";
+  let text = "❓ ";
   const head = m.pollHead({ index: i + 1, total: questions.length, header: q.header });
   if (head) {
-    entities.push({ type: "bold", offset: 0, length: head.length });
-    text = `${head}\n`;
+    entities.push({ type: "bold", offset: text.length, length: head.length });
+    text += `${head}\n`;
   }
   text += `${q.question}\n`;
   q.options.forEach((o, n) => {

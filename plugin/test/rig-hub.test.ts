@@ -276,7 +276,7 @@ function fakeWindow(sessionId: string, busy = false): Parameters<Hub["onClose"]>
 }
 
 function pollFor(sessionId: string) {
-  return { key: "q", sessionId, questions: [], answers: {}, index: 0, checked: new Set<number>(), messageIds: [], outcomes: [], taken: [], done: false, resolve() {} };
+  return { key: "q", sessionId, questions: [], answers: {}, index: 0, checked: new Set<number>(), messageIds: [], outcomes: [], taken: [], blocking: true, armed: false, done: false, resolve() {} };
 }
 
 test("each specified work category blocks update exit, while a pending shell does not", () => {
@@ -312,6 +312,9 @@ test("each specified work category blocks update exit, while a pending shell doe
     { name: "incoming update", add: () => { hub["updatesInFlight"]++; }, remove: () => { hub["updatesInFlight"]--; } },
   ];
   expect(hub["rigIdle"]()).toBe(true);
+  hub["polls"].set("nonblocking", { ...pollOf(), blocking: false });
+  expect(hub["rigIdle"]()).toBe(true);
+  hub["polls"].clear();
   for (const blocker of blockers) {
     blocker.add();
     expect(hub["rigIdle"](), blocker.name).toBe(false);

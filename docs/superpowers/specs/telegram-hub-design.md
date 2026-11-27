@@ -537,7 +537,7 @@ the sound of the results and the `/cleanup` texts are in `cleanup-design.md`. `/
 ## Setup (once, done by the user following the instructions)
 
 1. Create a supergroup and turn on "Topics" in it.
-2. Add the bot as an administrator with the "Manage topics" right.
+2. Add the bot as an administrator with the "Manage topics" and "Pin messages" rights.
 3. Find out the `groupId` (the hub writes to the log the IDs of the chats updates come from, or a setup command).
 4. Disable the official `telegram` plugin in all profiles and install `telegram-hub`.
 

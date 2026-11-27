@@ -229,6 +229,8 @@ export class FakeTelegram {
       case "createForumTopic":
         return ok({ message_thread_id: this.nextThreadId++, name: params.name, icon_color: 0 });
       case "editForumTopic":
+      case "pinChatMessage":
+      case "unpinChatMessage":
         return ok(true);
       case "getFile": {
         const f = this.files.get(String(params.file_id));

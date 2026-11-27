@@ -19,6 +19,7 @@ const hub = new Hub({
   sessionsFile: p.sessionsFile,
   outboxFile: p.outboxFile,
   cardsFile: p.cardsFile,
+  pollsFile: p.pollsFile,
   pollOffsetFile: p.pollOffsetFile,
   spoolDir: p.spoolDir,
   filesDir: p.filesDir,

@@ -58,6 +58,8 @@ export const ru: Messages = {
   pollStale: "Опрос устарел",
   pollPickOne: "Отметь хотя бы один вариант",
   pollCancelled: "✖️ Опрос отменён",
+  pollNonBlocking: "⏩ Агент продолжает работу. Свой ответ — ответом (reply) на это сообщение или после «✏️ Свой вариант».",
+  pollWithdrawn: "↩️ Агент отозвал вопрос",
   pollMovedToTerminal: "⌛ Опрос перенесён в терминал",
   pollHead: ({ index, total, header }) => total > 1 ? `Вопрос ${index} из ${total}${header ? `: ${header}` : ""}` : header ?? "",
   pollDone: "✅ Готово",

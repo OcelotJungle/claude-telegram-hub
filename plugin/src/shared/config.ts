@@ -25,6 +25,7 @@ export function paths() {
     sessionsFile: join(stateDir, "sessions.json"),
     outboxFile: join(stateDir, "outbox.json"),
     cardsFile: join(stateDir, "cards.json"),
+    pollsFile: join(stateDir, "questions.json"),
     pollOffsetFile: join(stateDir, "poll-offset.json"),
     spoolDir: join(stateDir, "spool"),
     filesDir: join(stateDir, "outbox-files"),

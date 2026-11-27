@@ -65,6 +65,8 @@ export const en = {
   pollStale: "The poll is outdated",
   pollPickOne: "Pick at least one option",
   pollCancelled: "✖️ Poll cancelled",
+  pollNonBlocking: "⏩ The agent keeps working. To answer with your own text, reply to this message or press ✏️ Own option first.",
+  pollWithdrawn: "↩️ The agent withdrew the question",
   pollMovedToTerminal: "⌛ The poll was moved to the terminal",
   pollHead: ({ index, total, header }: { index: number; total: number; header: string | undefined }) =>
     total > 1 ? `Question ${index} of ${total}${header ? `: ${header}` : ""}` : header ?? "",

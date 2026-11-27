@@ -44,7 +44,8 @@ pressing a button of such a poll answers "The poll is outdated" and removes the 
 **Several questions.** One call can have up to 4 questions. They arrive one by one: the next one comes
 after the previous one is answered. The agent gets all the answers at once, when all are answered.
 
-**Message.** With sound. Text: the question header (`header`), the question itself, below it the numbered
+**Message.** With sound. Text starts with "❓ " so a poll stands out in the topic, then the question header
+(`header`), the question itself, below it the numbered
 options with descriptions. If an option has a `preview` (a code sample, a mockup), it goes under the option
 as a code block, cut to 700 characters. The message is always one, within the Telegram limit (4096
 characters) with room for the result line: if the text is longer than 3700 characters, previews are dropped, and if it is still
@@ -85,8 +86,69 @@ nothing.
 multiple choice, the labels separated by commas; for a custom answer, its text, cut like a quote in the
 reply context), "✖️ Poll cancelled" or "⌛ The poll was moved to the terminal".
 
-**One poll per session.** The agent cannot call a second `AskUserQuestion` while it waits for the first. If a
-new poll still arrives (the old hook died), the old one is closed as outdated.
+**One blocking poll per session.** The agent cannot call a second `AskUserQuestion` while it waits for the first. If a
+new one still arrives (the old hook died), the old blocking poll is closed as outdated. Open non-blocking polls
+(below) are not touched by it.
+
+## Non-blocking polls
+
+**Why.** A blocking poll stops the agent until the answer, even when it has other work that does not depend on
+it. The agent chooses per question: `AskUserQuestion` when it cannot go on without the answer, `tg_ask` when it
+has independent work meanwhile. The answer of a non-blocking poll reaches the agent later as a message that
+carries the questions, all their options and the choice, so the agent needs no memory of what it asked, even
+after compaction.
+
+**Asking.** The plugin tool `tg_ask` takes the same `questions` as `AskUserQuestion` (1–4 questions, 2–4
+options each, `multiSelect`, `preview`). The text the agent wrote before the call goes to the topic first, as
+before `tg_send_file`, so `tg_before_question` is not needed. The tool returns at once: "Asked in Telegram as
+question <id>. Go on with work that does not depend on the answer; the answer arrives later as a telegram-hub
+message carrying the questions, options and choice. If you no longer need it, withdraw it with tg_withdraw."
+It returns an error while Telegram mode is off or while a start or stop holds the session. The MCP server
+instructions tell the agent which of the two to use.
+
+**In the topic.** The question looks like a blocking one (same text, buttons, several questions one by one),
+with one line under the text: "⏩ The agent keeps working. To answer with your own text, reply to this message
+or press ✏️ Own option first." Several non-blocking polls of a session can be open at once, next to a
+blocking one. The current question message of an open non-blocking poll is pinned in the topic, so a waiting
+question is seen at once: the next question of the same poll takes the pin over, and the end of the poll
+(answered, cancelled, withdrawn, its session gone) unpins it. Pinning needs the bot's "Pin messages" admin
+right; without it the pin fails, the hub logs a warning, and the poll works unpinned.
+
+**Own text.** While a non-blocking poll is open, a topic message answers it only when it is a reply to that
+question's message, or when it comes after a press of "✏️ Own option" on that question (the press arms the
+poll for the next message, as the hint says; the messages sent together with it join the answer). Any other
+message goes to the agent as usual: a plain message sent right after a reply is not part of the reply's answer.
+At most one poll of a session is armed: a press of "✏️ Own option" on any poll, blocking or not, disarms the
+others. A message is matched in this order: the armed poll, the poll whose question it replies to, the
+session's blocking poll (which keeps "any message answers"), else the agent. A "!" message does not cancel a
+non-blocking poll; it only interrupts the turn as usual.
+
+**The answer to the agent.** When every question is answered, the agent gets one incoming message from
+telegram-hub (English, like other hub-built texts to the agent), with each question's header and text, all
+options (label and description, no previews) and the answer: the chosen label or labels, or the custom text with
+its file marks. It goes the way of a command's result: a window that is starting gets it after the start, a
+session with no window is launched for it, as for a topic message. The message waits in the hub's file until
+a window has taken it; after a hub restart it waits through the same start grace as a command's result, so a
+window that reconnects in time gets it without a second launch. The ✍ reaction of a custom answer comes off
+when this message reaches the agent.
+
+**Cancel.** "✖️ Cancel" closes the poll ("✖️ Poll cancelled"), and the agent gets the same kind of message
+saying the user declined, with the questions answered so far.
+
+**Withdrawal.** `tg_withdraw(id)` closes an open non-blocking poll of the agent's own session: the buttons go,
+the question is marked "↩️ The agent withdrew the question", and nothing goes to the agent. The tool answers as
+soon as the poll is closed, without waiting for the edit in Telegram. Withdrawing an unknown or closed poll
+returns an error naming that.
+
+**Lifetime.** A non-blocking poll has no time limit and ends only when answered, cancelled or withdrawn, or
+when its session is gone for good (cleanup, its topic deleted). Mode off, a window that ends or restarts, a new
+blocking poll and a hub restart do not end it: the hub keeps open non-blocking polls in a file and loads them at
+start. A non-blocking poll does not count as "waiting on the user" for rig's lifecycle checks. A question
+Telegram did not accept goes back to the agent as an error message instead of moving to the terminal. A closed
+poll stays in the file until its unpin and its outcome edit are done, so a restart in between finishes them. A
+custom answer still in its quiet window when the hub stops is taken as the answer before the stop. A question
+Telegram accepted right before a hub crash, before the hub saved its message id, is sent again after the restart:
+like every hub message, a question goes at least once.
 
 ## How it works
 
@@ -137,5 +199,6 @@ closed poll answers "The poll is outdated" and removes the buttons.
 `q:<key>:<question number>:<action>`, the key is 8 hex characters, as with permissions. Pressing a button of a
 question that is not the current one counts as outdated.
 
-**State.** The hub keeps open polls in memory; when the hub restarts, the request is aborted and the poll
-opens in the terminal.
+**State.** The hub keeps open blocking polls in memory; when the hub restarts, the request is aborted and the
+poll opens in the terminal. Open non-blocking polls are also kept in a file next to the cards file and loaded at
+start.

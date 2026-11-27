@@ -8,6 +8,7 @@ import type { AskQuestion, ChannelMeta, EnableResult, HookBody, HubToPlugin, Per
 import type { PermissionMode, SessionProgress } from "./rig-session.ts";
 import type { OutItem, Piece } from "./outbox.ts";
 import type { Poll } from "./questions.ts";
+import type { PollEffects, PollDelivery } from "./saved-polls.ts";
 import type { SessionRecord } from "./sessions.ts";
 import type { Button, Message, TelegramApi, Update } from "./telegram.ts";
 import type { RichMessage } from "./rich.ts";
@@ -45,10 +46,12 @@ import { infoText } from "./info-text.ts";
 import { autocompactOutcome, cleanupOutcome, compactOutcome, failureOutcome, renameOutcome, stopOutcome } from "./session-outcome.ts";
 import { autocompactArg, hubCommandOf, machineCommandOf, routeCallback, routeUpdate } from "./router.ts";
 import { accountOf, SessionStore, topicName } from "./sessions.ts";
-import { isThreadNotFound, TelegramError } from "./telegram.ts";
+import { isPermanentMessageEffectError, isThreadNotFound, TelegramError } from "./telegram.ts";
 import { media, richPhotos, richToMarkdown } from "./rich.ts";
 import { withContext } from "./reply-context.ts";
-import { answerLine, CANCEL_REASON, checkedLabels, parsePollPress, POLL_PREFIX, questionButtons, questionText, withOutcome } from "./questions.ts";
+import { answerLine, CANCEL_REASON, checkedLabels, parsePollPress, pollMessage, POLL_PREFIX, questionButtons, questionText, withOutcome } from "./questions.ts";
+import { loadPolls, savePolls } from "./saved-polls.ts";
+import { StartGrace } from "./start-grace.ts";
 import { richPieces } from "./rich-out.ts";
 import { DEFAULT_VIDEO_TOOLS, probeVideo, thumbPath } from "./video.ts";
 import { EXEC_CARD_MS, EXEC_CHECK_MS, EXEC_MAX_AGE_MS, Execs } from "./exec.ts";
@@ -163,7 +166,8 @@ type Card = {
   // Go with the first send and every edit; an edit without them takes them off.
   buttons?: Button[][];
 };
-type Inbound = { content: string; meta: ChannelMeta; onSent(): void };
+// onDropped: the window's socket refused the send; without it a dropped send counts as delivered.
+type Inbound = { content: string; meta: ChannelMeta; onSent(): void; onDropped?(): void };
 // What a starting session gets once it connects: topic messages and the
 // results of topic commands.
 type Held = { message: Message } | { inbound: Inbound };
@@ -193,6 +197,7 @@ export type HubOptions = {
   outboxFile: string;
   // Where subagent cards are kept across restarts; in memory only without it.
   cardsFile?: string;
+  pollsFile?: string;
   // Where the Telegram update offset is kept across restarts; in memory only without it.
   pollOffsetFile?: string;
   // Where a closing window leaves the text it could not hand to a hub.
@@ -305,8 +310,14 @@ export class Hub {
   private registeringCommands: Promise<void> | undefined;
   // Permission prompts sent to topics, by the key in their buttons' data.
   private permissions = new Map<string, { sessionId: string; requestId: string; settled?: boolean } & Formatted>();
-  // Open AskUserQuestion polls, by the key in their buttons' data; one per session.
+  // Open polls, by the key in their buttons' data: at most one blocking (AskUserQuestion) poll per session,
+  // and any number of non-blocking (tg_ask) ones.
   private polls = new Map<string, Poll>();
+  private pollDeliveries = new Map<string, PollDelivery>();
+  private pollEffectRecords = new Map<string, PollEffects>();
+  private effectWork = new Map<string, Promise<void>>();
+  private pollReports = new Set<string>();
+  private pollPins = new Map<string, Promise<void>>();
   // Questions waiting for their window to catch up, by poll key.
   private catchUps = new Map<string, () => void>();
   // Messages that answer a poll's question, by poll key: those sent together
@@ -387,10 +398,18 @@ export class Hub {
   private disableConfirmations = new Map<string, RigConfirmation>();
 
   private timers: Timers;
+  private startGrace: StartGrace;
 
   constructor(private opts: HubOptions) {
     this.timers = opts.timers ?? realTimers;
+    this.startGrace = new StartGrace(this.timers);
     this.store = new SessionStore(opts.sessionsFile);
+    if (opts.pollsFile) {
+      const saved = loadPolls(opts.pollsFile, opts.log);
+      for (const p of saved.polls) this.polls.set(p.key, p);
+      for (const delivery of saved.deliveries) this.pollDeliveries.set(delivery.key, delivery);
+      for (const record of saved.records) this.pollEffectRecords.set(record.key, record);
+    }
     this.log = opts.log;
     this.outbox = new Outbox(opts.outboxFile, opts.log);
     this.rig = new Rig({ find: opts.findRig ?? (() => opts.rigDir ? findRig(opts.platform ?? PLATFORM) : undefined), platform: opts.platform ?? PLATFORM,
@@ -405,7 +424,7 @@ export class Hub {
       this.rigLifecycle = new RigLifecycle({ dir: opts.rigDir, head, started: () => started,
         now: () => this.timers.now(), idle: () => this.rigIdle(),
         notice: (id, text) => { const group = opts.config().groupId; if (group) this.machineOutbox.post(id, { chatId: group }, text); },
-        // Stopping first hands waiting answers and open polls back and flushes batches; the exit happens even if that fails.
+        // Stopping first hands waiting answers and blocking polls back and flushes batches; the exit happens even if that fails.
         exit: code => { this.spawn(this.stop().catch(error => this.log.warn(`stop before restart: ${String(error)}`)).then(() => opts.onExit(code))); },
         warn: text => this.log.warn(text), messages: () => this.m() });
       this.rigEvents = new RigEvents({ dir: opts.rigDir, stateDir: dirname(opts.outboxFile), running: () => this.running,
@@ -455,6 +474,7 @@ export class Hub {
         maxAgeMs: opts.execMaxAgeMs ?? EXEC_MAX_AGE_MS,
         hasWindow: sid => this.connOf(sid) !== undefined,
         graceMs: opts.execGraceMs ?? EXEC_GRACE_MS,
+        startGrace: this.startGrace,
         log: opts.log,
         messages: () => this.m(),
         machineCard: (record, text, final, kind, buttons) => {
@@ -502,6 +522,14 @@ export class Hub {
     if (this.outbox.size) this.log.info(`${this.outbox.size} queued piece(s) left by the previous hub — delivering`);
     for (const item of this.outbox.items()) if (item.files) this.fileMessages.set(messageOf(item.id), { errors: [] });
     for (const sid of this.outbox.sessions()) this.spawn(this.pump(sid));
+    for (const poll of this.polls.values()) {
+      const current = poll.messageIds[poll.index];
+      if (poll.pinnedMessageId !== undefined && poll.pinnedMessageId !== current) this.changePollPin(poll, poll.pinnedMessageId, false);
+      if (current === undefined) this.queueQuestion(poll);
+      else if (poll.pinnedMessageId !== current) this.changePollPin(poll, current, true);
+    }
+    this.startGrace.start(this.opts.execGraceMs ?? EXEC_GRACE_MS, () => this.flushPollResults());
+    for (const record of this.pollEffectRecords.values()) this.schedulePollEffects(record);
     this.ingestSpool();
     this.spoolTimer = this.timers.setRepeat(() => this.ingestSpool(), this.opts.spoolScanMs ?? SPOOL_SCAN_MS);
     this.typingTimer = this.timers.setRepeat(() => {
@@ -533,10 +561,12 @@ export class Hub {
       await Promise.all([...this.batches.keys(), ...this.batchSends.keys()].map(sid => this.flushBatch(sid)));
     }
     this.batchIds.clear();
-    // Open polls go back to the terminal, which the next hub cannot answer.
-    await Promise.allSettled([...this.polls.values()].map(p => this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal)));
+    // Blocking polls go back to the terminal; other polls survive the restart.
+    await Promise.allSettled([...this.polls.values()].filter(p => p.blocking).map(p => this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal)));
     // A question still being sent shows the outcome right after its send.
     await Promise.allSettled([...this.questionSends]);
+    await Promise.allSettled([...this.pollPins.values()]);
+    await Promise.allSettled([...this.effectWork.values()]);
     if (this.idleTimer) this.clearTimer(this.idleTimer);
     if (this.spoolTimer) this.clearTimer(this.spoolTimer);
     if (this.typingTimer) this.clearTimer(this.typingTimer);
@@ -546,6 +576,7 @@ export class Hub {
     for (const t of this.reactionTimers.values()) this.clearTimer(t);
     // The commands go on; the next hub picks them up.
     this.execs?.stop();
+    this.startGrace.stop();
     this.server?.stop(true);
     this.log.info("hub stopped");
   }
@@ -673,9 +704,10 @@ export class Hub {
     const sid = ws.data.sessionId;
     if (!this.running) return;
     if (sid) this.log.info(`window for session ${sid} disconnected`);
-    // Without its window the session cannot take an answer any more.
+    // Without its window a blocking poll cannot return an answer to its hook.
     if (sid && !this.connOf(sid)) {
-      for (const p of this.polls.values()) if (p.sessionId === sid) this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal));
+      this.endBlockingPolls(sid);
+      this.flushPollResults(sid, true);
     }
     // The window a stop or a cleanup ended is gone: what was held meanwhile goes the way a new topic message would.
     const closing = [...this.launches].filter(([launchSid, l]) => l.ending?.closing && this.endingSettled(launchSid, l.old));
@@ -710,16 +742,19 @@ export class Hub {
   }
 
   private maybeExit(): void {
-    if (!this.idleExpired || !this.running || this.conns.size > 0 || this.deliverable() > 0 || this.machineOutbox.size > 0 || this.machineOutbox.busy || this.alwaysOn()) return;
+    if (!this.idleExpired || !this.running || this.conns.size > 0 || this.deliverable() > 0 || this.machineOutbox.size > 0 || this.machineOutbox.busy || this.effectWork.size > 0 || this.pollPins.size > 0 || this.alwaysOn()) return;
     if (this.outbox.size) this.log.info(`no plugins connected — exiting; ${this.outbox.size} queued piece(s) wait on disk until the setup is fixed`);
     else this.log.info("no plugins connected — exiting");
     this.spawn(this.stop().then(() => this.opts.onExit()));
   }
 
-  private send(ws: WS, msg: HubToPlugin): void {
+  private send(ws: WS, msg: HubToPlugin): boolean {
     try {
-      if (ws.send(JSON.stringify(msg)) !== 0) this.messagesTo.set(ws, (this.messagesTo.get(ws) ?? 0) + 1);
+      if (ws.send(JSON.stringify(msg)) === 0) return false;
+      this.messagesTo.set(ws, (this.messagesTo.get(ws) ?? 0) + 1);
+      return true;
     } catch {}
+    return false;
   }
 
   private connOf(sessionId: string): WS | undefined {
@@ -879,7 +914,24 @@ ${msg.text}`);
       if (!sid) throw new Error("window has not said hello");
       if (msg.op === "enable") result = await this.chain(sid, () => this.enable(sid, ws.data.cwd ?? "", ws.data.account, msg.title));
       else if (msg.op === "disable") result = this.setEnabled(sid, false, true);
-      else result = await this.requireApi().downloadFile(msg.fileId, this.opts.inboxDir);
+      else if (msg.op === "download") result = await this.requireApi().downloadFile(msg.fileId, this.opts.inboxDir);
+      else if (msg.op === "ask") {
+        if (!this.store.get(sid)?.enabled || this.isStarting(sid)) throw new Error("Telegram mode is off or the session is starting or stopping");
+        const key = randomUUID().replaceAll("-", "").slice(0, PERMISSION_KEY_CHARS);
+        const p: Poll = { key, sessionId: sid, questions: msg.questions, answers: {}, index: 0, checked: new Set(), messageIds: [], outcomes: [], taken: [], blocking: false, armed: false, done: false, resolve: () => {} };
+        this.polls.set(key, p);
+        if (!this.saveOpenPolls()) {
+          this.polls.delete(key);
+          throw new Error("could not save the question");
+        }
+        this.queueQuestion(p);
+        result = key;
+      } else {
+        const p = this.polls.get(msg.key);
+        if (!p || p.blocking || p.sessionId !== sid) throw new Error(`Question ${msg.key} is unknown or closed`);
+        this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollWithdrawn));
+        result = `Question ${msg.key} withdrawn.`;
+      }
       this.send(ws, { type: "res", id: msg.id, ok: true, result });
     } catch (e) {
       this.send(ws, { type: "res", id: msg.id, ok: false, error: e instanceof TelegramError ? e.message : e instanceof Error ? e.message : String(e) });
@@ -990,7 +1042,7 @@ ${msg.text}`);
     this.store.setEnabled(sessionId, on, byUser);
     this.pushState(sessionId);
     // With the mode off the user answers in the terminal, as on a timeout.
-    if (!on) for (const p of this.polls.values()) if (p.sessionId === sessionId) this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal));
+    if (!on) this.endBlockingPolls(sessionId);
     return on;
   }
 
@@ -1046,16 +1098,14 @@ ${msg.text}`);
 
   // --- questions ------------------------------------------------------------
 
-  // An AskUserQuestion call from the PreToolUse hook: the questions go to the
-  // topic one at a time, and the promise settles with the topic's answer, or
-  // with "none" when the call goes back to the terminal (the hook gave up,
-  // the window left, the hub stops). A newer poll of the session ends the old one.
+  // A blocking question goes to the topic one question at a time; a newer
+  // blocking question ends the old hook's poll.
   private askQuestion(sessionId: string, questions: AskQuestion[], signal: AbortSignal): Promise<QuestionDecision> {
     if (this.isStarting(sessionId)) return Promise.resolve({ decision: "none" });
-    for (const old of this.polls.values()) if (old.sessionId === sessionId) this.spawn(this.finishPoll(old, { decision: "none" }, this.m().pollMovedToTerminal));
+    this.endBlockingPolls(sessionId);
     const key = randomUUID().replaceAll("-", "").slice(0, PERMISSION_KEY_CHARS);
     return new Promise(resolve => {
-      const p: Poll = { key, sessionId, questions, answers: {}, index: 0, checked: new Set(), messageIds: [], outcomes: [], taken: [], done: false, resolve };
+      const p: Poll = { key, sessionId, questions, answers: {}, index: 0, checked: new Set(), messageIds: [], outcomes: [], taken: [], blocking: true, armed: false, done: false, resolve };
       this.polls.set(key, p);
       if (signal.aborted) {
         this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal));
@@ -1067,6 +1117,146 @@ ${msg.text}`);
         if (!p.done) this.queueQuestion(p);
       }));
     });
+  }
+
+  private saveOpenPolls(): boolean {
+    if (!this.opts.pollsFile) return true;
+    try {
+      savePolls(this.opts.pollsFile, [...this.polls.values()], [...this.pollDeliveries.values()], [...this.pollEffectRecords.values()]);
+      return true;
+    } catch (e) {
+      this.log.warn(`saving questions failed: ${e}`);
+      return false;
+    }
+  }
+
+  private deliverPollResult(delivery: PollDelivery): void {
+    if (this.pollReports.has(delivery.key)) return;
+    this.pollReports.add(delivery.key);
+    this.reportExec(delivery.sessionId, {
+      content: delivery.content, meta: { question_id: delivery.key },
+      onDropped: () => { this.pollReports.delete(delivery.key); },
+      onSent: () => {
+        for (const id of delivery.taken) this.clearTaken(id);
+        this.pollDeliveries.delete(delivery.key);
+        this.pollReports.delete(delivery.key);
+        this.saveOpenPolls();
+      },
+    });
+  }
+
+  private flushPollResults(sessionId?: string, disconnected = false): void {
+    for (const delivery of this.pollDeliveries.values()) {
+      if (sessionId !== undefined && delivery.sessionId !== sessionId) continue;
+      if (!disconnected && this.startGrace.active() && !this.connOf(delivery.sessionId)) continue;
+      this.deliverPollResult(delivery);
+    }
+  }
+
+  private resultsConnected(sessionId: string): void {
+    this.execs?.connected(sessionId);
+    this.flushPollResults(sessionId);
+  }
+
+  private schedulePollEffects(record: PollEffects): void {
+    const previous = this.effectWork.get(record.key) ?? Promise.resolve();
+    const work = previous.then(() => this.applyPollEffects(record));
+    this.effectWork.set(record.key, work);
+    this.spawn(work.finally(() => {
+      if (this.effectWork.get(record.key) === work) this.effectWork.delete(record.key);
+      this.maybeExit();
+    }));
+  }
+
+  private pollEffects(p: Poll): PollEffects {
+    let record = this.pollEffectRecords.get(p.key);
+    if (!record) {
+      record = { kind: "effects", key: p.key, sessionId: p.sessionId, effects: [] };
+      this.pollEffectRecords.set(p.key, record);
+    }
+    return record;
+  }
+
+  private async applyPollEffects(record: PollEffects): Promise<void> {
+    const api = this.opts.api;
+    const groupId = this.opts.config().groupId;
+    if (!api || !groupId) return;
+    await this.pollPins.get(record.key);
+    for (const effect of [...record.effects]) {
+      try {
+        if (effect.kind === "unpin") await api.unpinMessage(groupId, effect.messageId);
+        else await api.editMessageText(groupId, effect.messageId, effect.text, effect.entities);
+      } catch (e) {
+        if (!isPermanentMessageEffectError(e)) {
+          this.log.warn(`${effect.kind === "unpin" ? "unpinning" : "editing"} question ${record.key} failed: ${e}`);
+          continue;
+        }
+      }
+      record.effects = record.effects.filter(current => current !== effect);
+      const poll = this.polls.get(record.key);
+      if (effect.kind === "unpin" && poll?.pinnedMessageId === effect.messageId) poll.pinnedMessageId = undefined;
+      this.saveOpenPolls();
+    }
+    if (!record.effects.length && record.pendingIndex === undefined) {
+      this.pollEffectRecords.delete(record.key);
+      this.saveOpenPolls();
+    }
+  }
+
+  private endBlockingPolls(sessionId: string): void {
+    for (const p of this.polls.values()) if (p.sessionId === sessionId && p.blocking) {
+      this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal));
+      this.spawn(this.takeAnswer(p.key));
+    }
+  }
+
+  // Ends the session's non-blocking polls; when the session lives on (its topic was deleted), the agent hears of it.
+  private endSessionPolls(sessionId: string, why?: string): void {
+    for (const p of this.polls.values()) if (p.sessionId === sessionId && !p.blocking) {
+      if (!why) {
+        const group = this.answerGroups.get(p.key);
+        if (group) { this.clearTimer(group.timer); this.answerGroups.delete(p.key); }
+      }
+      this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollCancelled, why ? { status: "closed", reason: why } : undefined));
+      if (why) this.spawn(this.takeAnswer(p.key));
+    }
+  }
+
+  private pollText(p: Poll, index: number): Formatted {
+    const text = questionText(this.m(), p.questions, index);
+    return p.blocking ? text : withOutcome(text, this.m().pollNonBlocking);
+  }
+
+  // Pin operations for one poll must finish in order, including when an
+  // answer arrives before Telegram has finished pinning its question.
+  private changePollPin(p: Poll, messageId: number, pin: boolean): void {
+    const api = this.opts.api;
+    const groupId = this.opts.config().groupId;
+    if (!api || !groupId) return;
+    if (!pin) {
+      const record = this.pollEffects(p);
+      if (!record.effects.some(effect => effect.kind === "unpin" && effect.messageId === messageId)) record.effects.push({ kind: "unpin", messageId });
+      this.saveOpenPolls();
+      this.schedulePollEffects(record);
+      return;
+    }
+    const previous = this.pollPins.get(p.key) ?? Promise.resolve();
+    const task = previous.then(async () => {
+      try {
+        if (pin) await api.pinMessage(groupId, messageId);
+        else await api.unpinMessage(groupId, messageId);
+        if (pin) p.pinnedMessageId = messageId;
+        else if (p.pinnedMessageId === messageId) p.pinnedMessageId = undefined;
+        this.saveOpenPolls();
+      } catch (e) {
+        this.log.warn(`${pin ? "pinning" : "unpinning"} question ${p.key} failed: ${e}`);
+      }
+    });
+    this.pollPins.set(p.key, task);
+    this.spawn(task.finally(() => {
+      if (this.pollPins.get(p.key) === task) this.pollPins.delete(p.key);
+      this.maybeExit();
+    }));
   }
 
   // The agent's text before the tool call reaches the hub only when the
@@ -1089,21 +1279,41 @@ ${msg.text}`);
   }
 
   private queueQuestion(p: Poll): void {
-    const f = questionText(this.m(), p.questions, p.index);
+    const f = this.pollText(p, p.index);
     const piece = { text: f.text, silent: !notifies("action"), buttons: questionButtons(this.m(), p), ...(f.entities.length ? { entities: f.entities } : {}) };
     if (this.outbox.add(`poll:${p.key}:${p.index}`, p.sessionId, [piece])) this.spawn(this.pump(p.sessionId));
   }
 
-  private async finishPoll(p: Poll, decision: QuestionDecision, outcome: string): Promise<void> {
+  private async finishPoll(p: Poll, decision: QuestionDecision, outcome: string, failure?: { status: "closed" | "rejected"; reason: string }): Promise<void> {
     if (p.done) return;
     p.done = true;
+    const currentMessage = p.messageIds[p.index];
+    const unpin = new Set<number>();
+    if (p.pinnedMessageId !== undefined) unpin.add(p.pinnedMessageId);
+    if (currentMessage !== undefined && this.pollPins.has(p.key)) unpin.add(currentMessage);
+    const formatted = !p.blocking && currentMessage !== undefined ? withOutcome(this.pollText(p, p.index), outcome) : undefined;
+    const pending = !p.blocking && currentMessage === undefined && this.outbox.hasMessage(`poll:${p.key}:${p.index}`);
+    const record = !p.blocking && (unpin.size || formatted || pending || this.pollEffectRecords.has(p.key)) ? this.pollEffects(p) : undefined;
+    if (record) {
+      for (const messageId of unpin) if (!record.effects.some(effect => effect.kind === "unpin" && effect.messageId === messageId)) record.effects.push({ kind: "unpin", messageId });
+      if (formatted && currentMessage !== undefined) record.effects.push({ kind: "edit", messageId: currentMessage, ...formatted });
+      if (pending) { record.pendingIndex = p.index; record.outcome = outcome; }
+    }
+    if (record) this.pollEffectRecords.set(p.key, record);
+    const status = failure?.status ?? (decision.decision === "allow" ? "answered" : decision.decision === "deny" ? "declined" : undefined);
+    const delivery: PollDelivery | undefined = !p.blocking && status ? { kind: "delivery", key: p.key, sessionId: p.sessionId, content: pollMessage(p, status, failure?.reason), taken: [...p.taken] } : undefined;
+    if (delivery) this.pollDeliveries.set(p.key, delivery);
     this.polls.delete(p.key);
+    this.saveOpenPolls();
     p.outcomes[p.index] = outcome;
     p.resolve(decision);
-    // The agent has the answers now; with none, it never gets them.
-    if (decision.decision === "allow") for (const id of p.taken) this.clearTaken(id);
+    // A blocking hook has the answers now; a later message clears them on delivery.
+    if (p.blocking && decision.decision === "allow") for (const id of p.taken) this.clearTaken(id);
+    // Through the start grace like a saved result: an answer right after a restart waits for its window.
+    if (delivery && (this.running || this.connOf(p.sessionId))) this.flushPollResults(p.sessionId);
     this.log.info(`question poll ${p.key} of session ${p.sessionId}: ${decision.decision}`);
-    await this.showOutcome(p, p.index);
+    if (record) this.schedulePollEffects(record);
+    else if (p.blocking) await this.showOutcome(p, p.index);
   }
 
   // A sent question shows its outcome instead of the buttons; one still in
@@ -1114,20 +1324,27 @@ ${msg.text}`);
     const api = this.opts.api;
     const groupId = this.opts.config().groupId;
     if (id === undefined || outcome === undefined || !api || !groupId) return;
-    const f = withOutcome(questionText(this.m(), p.questions, i), outcome);
+    const f = withOutcome(this.pollText(p, i), outcome);
     await api.editMessageText(groupId, id, f.text, f.entities).catch(e => this.log.warn(`editing a question message failed: ${e}`));
   }
 
   private async answerPoll(p: Poll, answer: string): Promise<void> {
     const q = p.questions[p.index];
     p.answers[q.question] = answer;
+    p.armed = false;
     if (p.index + 1 < p.questions.length) {
       const i = p.index;
       p.outcomes[i] = answerLine(answer);
       p.index++;
       p.checked = new Set();
+      if (!p.blocking) {
+        const id = p.messageIds[i];
+        if (id !== undefined) this.pollEffects(p).effects.push({ kind: "edit", messageId: id, ...withOutcome(this.pollText(p, i), p.outcomes[i]) });
+      }
+      this.saveOpenPolls();
       this.queueQuestion(p);
-      await this.showOutcome(p, i);
+      if (p.blocking) await this.showOutcome(p, i);
+      else { const record = this.pollEffectRecords.get(p.key); if (record) this.schedulePollEffects(record); }
       return;
     }
     await this.finishPoll(p, { decision: "allow", answers: { ...p.answers } }, answerLine(answer));
@@ -1141,7 +1358,7 @@ ${msg.text}`);
     const parsed = parsePollPress(press.data);
     const known = parsed ? this.polls.get(parsed.key) : undefined;
     // Nobody is left to take the answer: the question moves to the terminal and the button is stale.
-    const closed = known && !this.connOf(known.sessionId);
+    const closed = known && known.blocking && !this.connOf(known.sessionId);
     if (known && closed) this.spawn(this.finishPoll(known, { decision: "none" }, this.m().pollMovedToTerminal));
     const p = closed ? undefined : known;
     const q = p?.questions[p.index];
@@ -1160,6 +1377,9 @@ ${msg.text}`);
       return;
     }
     if (action === "custom") {
+      for (const other of this.polls.values()) if (other.sessionId === p.sessionId) other.armed = false;
+      p.armed = true;
+      this.saveOpenPolls();
       this.enqueue(p.sessionId, `qhint-${p.key}-${p.index}-${randomUUID()}`, this.m().pollCustomHint, notifies("info"), false);
       await ack();
       return;
@@ -1182,7 +1402,8 @@ ${msg.text}`);
     }
     if (p.checked.has(action)) p.checked.delete(action);
     else p.checked.add(action);
-    const f = questionText(this.m(), p.questions, p.index);
+    this.saveOpenPolls();
+    const f = this.pollText(p, p.index);
     const buttons = questionButtons(this.m(), p);
     await ack();
     await api.editMessageText(groupId, press.messageId, f.text, f.entities, buttons).catch(warn("editing a question message"));
@@ -1195,15 +1416,36 @@ ${msg.text}`);
     const p = this.polls.get(key);
     const outcome = p?.outcomes[i];
     if (!p) {
+      const record = this.pollEffectRecords.get(key);
+      if (record?.pendingIndex === i) {
+        delete record.pendingIndex;
+        delete record.outcome;
+        this.saveOpenPolls();
+        this.schedulePollEffects(record);
+      }
       this.log.info(`question poll ${key} ended before its question ${i + 1} was sent; skipping it`);
       return;
     }
+    if (p.messageIds[i] !== undefined) return;
     const { text } = item;
     const buttons = outcome === undefined ? questionButtons(this.m(), p) : undefined;
     const body = outcome === undefined ? text : `${text}\n\n${outcome}`;
     const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendMessage(groupId, thread, body, item.silent, item.entities, buttons));
     p.messageIds[i] = sent.message_id;
-    if (outcome === undefined && p.outcomes[i] !== undefined) await this.showOutcome(p, i);
+    const record = this.pollEffectRecords.get(key);
+    if (record?.pendingIndex === i && record.outcome !== undefined) {
+      record.effects.push({ kind: "edit", messageId: sent.message_id, ...withOutcome(this.pollText(p, i), record.outcome) });
+      delete record.pendingIndex;
+      delete record.outcome;
+      this.schedulePollEffects(record);
+    }
+    this.saveOpenPolls();
+    if (!p.blocking && !p.done && p.index === i) {
+      const previous = p.messageIds.slice(0, i).findLast(id => id !== undefined);
+      if (previous !== undefined) this.changePollPin(p, previous, false);
+      this.changePollPin(p, sent.message_id, true);
+    }
+    if (outcome === undefined && p.outcomes[i] !== undefined && !(p.done && record)) await this.showOutcome(p, i);
   }
 
   // --- subagent cards -------------------------------------------------------
@@ -1380,7 +1622,7 @@ ${msg.text}`);
   private filesSent(id: string, sessionId: string, errors: string[], ws?: WS): void {
     const msg: HubToPlugin = { type: "filesSent", id, ...(errors.length ? { error: errors.join("; ") } : {}) };
     const target = ws && this.conns.has(ws) ? ws : this.connOf(sessionId);
-    if (target) return this.send(target, msg);
+    if (target) { this.send(target, msg); return; }
     this.heldResults.set(sessionId, [...(this.heldResults.get(sessionId) ?? []), msg]);
   }
 
@@ -1392,6 +1634,14 @@ ${msg.text}`);
   // A piece left the queue: its files are no longer needed, and the window
   // hears when the last send of its files is done.
   private settled(item: OutItem): void {
+    const poll = POLL_ITEM.exec(item.id);
+    const record = poll ? this.pollEffectRecords.get(poll[1]) : undefined;
+    if (record && record.pendingIndex === Number(poll?.[2])) {
+      delete record.pendingIndex;
+      delete record.outcome;
+      this.saveOpenPolls();
+      this.schedulePollEffects(record);
+    }
     if (item.files) this.dropFiles(item.files);
     const id = messageOf(item.id);
     const entry = this.fileMessages.get(id);
@@ -1580,10 +1830,12 @@ ${msg.text}`);
       return;
     }
     this.log.error(`Telegram rejected a message for session ${item.sessionId}: ${reason}\n--- text ---\n${item.text}\n--- end ---`);
-    // A question the topic cannot show is asked in the terminal.
+    // A rejected blocking question goes to the terminal; the agent hears of a non-blocking one.
     const pollKey = item.notice ? undefined : POLL_ITEM.exec(item.id)?.[1];
     const poll = pollKey ? this.polls.get(pollKey) : undefined;
-    if (poll) this.spawn(this.finishPoll(poll, { decision: "none" }, this.m().pollMovedToTerminal));
+    if (poll) {
+      this.spawn(this.finishPoll(poll, { decision: "none" }, this.m().pollMovedToTerminal, poll.blocking ? undefined : { status: "rejected", reason }));
+    }
     if (item.notice) {
       this.outbox.remove(item.id);
       this.settled(item);
@@ -1644,6 +1896,7 @@ ${msg.text}`);
     } catch (e) {
       if (!isThreadNotFound(e)) throw e;
       // The topic was deleted by hand: give the session a new one.
+      this.endSessionPolls(sessionId, "its Telegram topic was deleted");
       const newId = await this.createTopic(api, groupId, sessionId);
       this.log.warn(`topic ${threadId} of session ${sessionId} is gone, created ${newId}`);
       return await send(newId);
@@ -1787,16 +2040,16 @@ ${msg.text}`);
     await this.deliver(api, route.sessionId, rest);
   }
 
-  // A message sent after the open poll's question showed answers it; an
-  // earlier one, or one sent while the question is not shown yet, reaches the
-  // agent. A "!" message cancels the poll and goes on to the agent as an
-  // ordinary message, since the agent waits for the answer and has no turn to
-  // stop. Returns the message to deliver, or undefined when nothing is left of it.
+  // Match custom answers to armed or replied-to questions, then blocking polls.
+  // A message before the question was shown remains ordinary incoming input.
   private async toPoll(api: TelegramApi, sessionId: string, m: Message): Promise<Message | undefined> {
-    let p: Poll | undefined;
-    for (const open of this.polls.values()) if (open.sessionId === sessionId) p = open;
-    if (!p) return m;
+    const open = [...this.polls.values()].filter(p => p.sessionId === sessionId);
     const role = pollRole(m, this.botUsername);
+    const blocking = open.find(p => p.blocking);
+    const replyId = m.reply_to_message?.message_id;
+    const album = m.media_group_id ? open.find(p => this.answerGroups.get(p.key)?.messages.some(part => part.media_group_id === m.media_group_id)) : undefined;
+    const p = role === "cancel" ? blocking : open.find(p => p.armed) ?? open.find(p => !p.blocking && replyId !== undefined && p.messageIds[p.index] === replyId) ?? album ?? blocking;
+    if (!p) return m;
     if (role === "pass") return m;
     if (role === "cancel") {
       this.spawn(this.finishPoll(p, { decision: "deny", reason: CANCEL_REASON }, this.m().pollCancelled));
@@ -1805,12 +2058,13 @@ ${msg.text}`);
       const plain = withoutInterrupt(m);
       return plain.text === "" ? undefined : plain;
     }
-    const shownAs = p.messageIds[p.index];
+    const index = p.index;
+    const shownAs = p.messageIds[index];
     if (shownAs === undefined || m.message_id <= shownAs || p.done) return m;
     const text = m.text ?? m.caption ?? (m.rich_message ? await this.richContent(api, m.rich_message) : undefined);
     const part = [text, await this.fileMark(api, m)].filter(s => s !== undefined && s !== "").join(" ");
     if (!part) return m;
-    if (p.done) return m;
+    if (p.done || p.index !== index) return m;
     this.addAnswer(api, p, m, part);
     return undefined;
   }
@@ -1846,7 +2100,7 @@ ${msg.text}`);
     }
     this.log.info(`question poll ${key}: answered by message(s) ${g.messages.map(m => m.message_id).join(", ")}`);
     // Like an inbound message, an answer shows ✍ while the agent does not have it.
-    if (this.connOf(p.sessionId)?.data.reportsSeen) {
+    if (!p.blocking || this.connOf(p.sessionId)?.data.reportsSeen) {
       for (const m of g.messages) {
         this.reactLater(m.message_id);
         p.taken.push(m.message_id);
@@ -2087,7 +2341,10 @@ ${msg.text}`);
         const hold = this.beginEnding(sessionId);
         // A cleanup ends the process whenever it succeeds; one that refuses (not compacted) touched nothing.
         return this.sessionAction(sessionId, msg.cleanupRunning, onProgress => this.rig.cleanup(sessionId, onProgress), cleanupOutcome,
-          result => this.endingDone(sessionId, hold, result.ok ? "ended" : "failed"));
+          result => {
+            if (result.ok) this.endSessionPolls(sessionId);
+            this.endingDone(sessionId, hold, result.ok ? "ended" : "failed");
+          });
       }
       case "compact": {
         const autocompact = autocompactArg(cmd.args);
@@ -2229,7 +2486,7 @@ ${msg.text}`);
     return open;
   }
 
-  // A stop or a cleanup begins: everything of the session that is on its way to the window (open polls,
+  // A stop or a cleanup begins: everything of the session that is on its way to the window (blocking polls,
   // batches, an open replay) is taken into the hold, and what comes later joins it, until the old window
   // is gone. A start already under way keeps its own hold.
   private beginEnding(sessionId: string): Launch {
@@ -2286,14 +2543,11 @@ ${msg.text}`);
     this.releaseHeld(sessionId, entry.held);
   }
 
-  // What is on its way to the session's window is taken into its hold: open polls end (their answers go back
+  // What is on its way to the session's window is taken into its hold: blocking polls end (their answers go back
   // to the terminal and are not swallowed), batches queued or waiting and an open replay give their
   // messages up, so none reaches a window that is about to end.
   private capturePending(sessionId: string): void {
-    for (const p of this.polls.values()) if (p.sessionId === sessionId) {
-      this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal));
-      this.spawn(this.takeAnswer(p.key));
-    }
+    this.endBlockingPolls(sessionId);
     for (const entry of this.batchItems.get(sessionId) ?? []) {
       entry.captured = true;
       for (const message of entry.messages) this.hold(sessionId, { message });
@@ -2380,10 +2634,10 @@ ${msg.text}`);
       const saved = this.retained.get(sessionId);
       if (saved) {
         this.retained.delete(sessionId);
-        this.replay(sessionId, saved, () => this.execs?.connected(sessionId));
+        this.replay(sessionId, saved, () => this.resultsConnected(sessionId));
         return;
       }
-      if (this.execs) this.whenReady(() => this.execs?.connected(sessionId));
+      this.whenReady(() => this.resultsConnected(sessionId));
       return;
     }
     // A window that says hello while a stop or a cleanup runs is the one being ended (its hello came late) or
@@ -2407,8 +2661,11 @@ ${msg.text}`);
     }
     this.log.info(`session ${sessionId} started, ${l.held.length} held message(s) to deliver`);
     this.launchEnded(sessionId, "started");
-    if (!l.held.length && !this.execs) return;
-    this.replay(sessionId, l.held, () => this.execs?.connected(sessionId));
+    if (!l.held.length && !this.execs) {
+      this.whenReady(() => this.resultsConnected(sessionId));
+      return;
+    }
+    this.replay(sessionId, l.held, () => this.resultsConnected(sessionId));
   }
 
   // Hands held messages and command results to the session's window, in the
@@ -2501,12 +2758,12 @@ ${msg.text}`);
   // moment: into the open window, else into a start under way, else it starts the session.
   private releaseHeld(sessionId: string, held: Held[]): void {
     if (!held.length) {
-      if (this.connOf(sessionId) && this.execs) this.whenReady(() => this.execs?.connected(sessionId));
+      if (this.connOf(sessionId)) this.whenReady(() => this.resultsConnected(sessionId));
       return;
     }
     const rest = held.filter(h => !this.hold(sessionId, h));
     if (!rest.length) return;
-    if (this.connOf(sessionId)) return this.replay(sessionId, rest, () => this.execs?.connected(sessionId));
+    if (this.connOf(sessionId)) return this.replay(sessionId, rest, () => this.resultsConnected(sessionId));
     this.launch(sessionId, undefined, rest);
   }
 
@@ -2582,7 +2839,7 @@ ${msg.text}`);
   }
 
   // Test hook: the work the hub still has under way that ends by itself and may still produce output;
-  // empty when nothing is left. Waits on a user (an open poll, a busy window), on the connect deadline
+  // empty when nothing is left. Waits on a user (a blocking poll, a busy window), on the connect deadline
   // of a starting session, and standing activity (spool scan, the typing timer) are not work in
   // this sense; a typing request already queued or sent is.
   busy(): string[] {
@@ -2607,8 +2864,8 @@ ${msg.text}`);
   private rigIdle(): boolean {
     return ![...this.conns].some(ws => ws.data.busy)
       && ![...this.permissions.values()].some(permission => !permission.settled && this.connOf(permission.sessionId))
-      && ![...this.polls.values()].some(poll => this.connOf(poll.sessionId))
-      && !this.catchUps.size && !this.questionSends.size
+      && ![...this.polls.values()].some(poll => poll.blocking && this.connOf(poll.sessionId))
+      && !this.catchUps.size && !this.questionSends.size && !this.effectWork.size && !this.pollPins.size
       && !(this.execs?.running() ?? 0) && !this.machineQueries && !this.machineTasks.size && !this.updatesInFlight
       && !this.launches.size && !this.readyTimers.size
       && ![...this.retained.values(), ...this.heldResults.values()].some(items => items.length)
@@ -2808,10 +3065,15 @@ ${msg.text}`);
       return;
     }
     this.setEnabled(sessionId, true);
-    this.send(ws, { type: "inbound", content: inbound.content, meta: inbound.meta });
+    const sent = this.send(ws, { type: "inbound", content: inbound.content, meta: inbound.meta });
+    if (!sent && inbound.onDropped) {
+      inbound.onDropped();
+      return;
+    }
     this.deliveredItems.add(inbound);
     inbound.onSent();
-    this.log.info(`command result ${inbound.meta.exec_id ?? "?"} → session ${sessionId}`);
+    const what = inbound.meta.question_id ? `question ${inbound.meta.question_id}` : `command result ${inbound.meta.exec_id ?? "?"}`;
+    this.log.info(`${what} → session ${sessionId}`);
   }
 
   // A rig session action holds the session: a start or a mode change, or a stop or a cleanup.
