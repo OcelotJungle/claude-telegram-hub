@@ -114,6 +114,7 @@ type HubExtras = {
   execFileLimit?: number;
   timers?: Timers;
   catchUpMs?: number;
+  blockingPollMs?: number;
   rigDir?: string;
   findRig?(): string | undefined;
   runRig?(invocation: RigInvocation, signal?: AbortSignal, progress?: RigProgress): Promise<RigOutput>;
@@ -152,6 +153,7 @@ async function startHub(o: StartOptions = {}): Promise<void> {
     readyDelayMs: READY_DELAY_MS,
     batchQuietMs: o.batchQuietMs ?? BATCH_QUIET_MS,
     catchUpMs: o.catchUpMs ?? CATCH_UP_MS,
+    ...(o.blockingPollMs !== undefined ? { blockingPollMs: o.blockingPollMs } : {}),
     ...(o.batchMaxMs ? { batchMaxMs: o.batchMaxMs } : {}),
     ...(o.projectsDir ? { projectsDir: o.projectsDir } : {}),
     ...(o.timers ? { timers: o.timers } : {}),
@@ -3929,6 +3931,8 @@ describe("topic commands", () => {
 });
 
 describe("questions", () => {
+  // A short injected deadline lets the manual clock drive conversion.
+  const BLOCKING_TEST_MS = 5_000;
   const Q1 = {
     question: "Which color?",
     header: "Color",
@@ -3970,6 +3974,143 @@ describe("questions", () => {
     return msg;
   };
   const edits = () => fake.callsOf("editMessageText");
+
+  test("an expired blocking question becomes a persisted non-blocking question", async () => {
+    const clock = newClock();
+    await startHub({ timers: clock, blockingPollMs: BLOCKING_TEST_MS });
+    const a = await enabled("a");
+    const answer = ask([Q1]);
+    const catchUp = await a.next("catchUp");
+    a.send({ type: "caughtUp", id: catchUp.id });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    const key = dataOf(question, 0).split(":")[1];
+    await clock.advance(BLOCKING_TEST_MS);
+    expect(await answer).toMatchObject({ decision: "deny", reason: expect.stringContaining(key) });
+    const edit = await waitFor(() => edits().find(e => e.message_id === id && String(e.text).includes(en.pollNonBlocking)));
+    expect(keys(edit)).toEqual(keys(question));
+    await waitFor(() => fake.callsOf("pinChatMessage").some(call => call.message_id === id));
+    expect(readFileSync(join(dir, "questions.json"), "utf8")).toContain(key);
+    press(dataOf(question, 0), id);
+    const delivered = await a.nextNew("inbound");
+    expect(delivered.meta.question_id).toBe(key);
+    expect(delivered.content).toContain("Answer: Red");
+  });
+
+  test("conversion keeps answers to earlier questions", async () => {
+    const clock = newClock();
+    await startHub({ timers: clock, blockingPollMs: BLOCKING_TEST_MS });
+    const a = await enabled("a");
+    const answer = ask([Q1, Q2]);
+    const catchUp = await a.next("catchUp");
+    a.send({ type: "caughtUp", id: catchUp.id });
+    const first = await shown();
+    press(dataOf(first, 0), fake.lastMessageId);
+    const second = await shown(2);
+    const id = fake.lastMessageId;
+    await clock.advance(BLOCKING_TEST_MS);
+    expect(await answer).toMatchObject({ decision: "deny" });
+    press(dataOf(second, 0), id);
+    press(dataOf(second, 3), id);
+    const delivered = await a.nextNew("inbound");
+    expect(delivered.content).toContain("Answer: Red");
+    expect(delivered.content).toContain("Answer: Cheese");
+  });
+
+  test("an answered blocking poll has no timeout effects", async () => {
+    const clock = newClock();
+    await startHub({ timers: clock, blockingPollMs: BLOCKING_TEST_MS });
+    const a = await enabled("a");
+    const answer = ask([Q1]);
+    const catchUp = await a.next("catchUp");
+    a.send({ type: "caughtUp", id: catchUp.id });
+    const question = await shown();
+    const key = dataOf(question, 0).split(":")[1];
+    expect(hub["blockingPollTimers"].has(key)).toBe(true);
+    press(dataOf(question, 0), fake.lastMessageId);
+    expect(await answer).toMatchObject({ decision: "allow" });
+    await settle();
+    expect(hub["blockingPollTimers"].has(key)).toBe(false);
+    const editCount = edits().length;
+    await clock.advance(BLOCKING_TEST_MS * 2);
+    await settle();
+    expect(edits()).toHaveLength(editCount);
+    expect(fake.callsOf("pinChatMessage")).toEqual([]);
+  });
+
+  test("a queued question uses its converted state when sent", async () => {
+    const clock = newClock();
+    await startHub({ timers: clock, blockingPollMs: BLOCKING_TEST_MS });
+    const a = await enabled("a");
+    const release = fake.holdNext("sendMessage");
+    try {
+      a.send({ type: "send", id: "before-poll", sessionId: "a", text: "Earlier message", notify: false });
+      await waitFor(() => fake.callsOf("sendMessage").length === 1);
+      const answer = ask([Q1]);
+      const catchUp = await a.next("catchUp");
+      a.send({ type: "caughtUp", id: catchUp.id });
+      await waitFor(() => readFileSync(join(dir, "outbox.json"), "utf8").includes("poll:"));
+      await clock.advance(BLOCKING_TEST_MS);
+      expect(await answer).toMatchObject({ decision: "deny" });
+      release();
+      const question = await polled(2);
+      expect(question.text).toContain(en.pollNonBlocking);
+      await waitFor(() => fake.callsOf("pinChatMessage").length === 1);
+    } finally {
+      release();
+    }
+  });
+
+  test("a question on its way when the poll converts gets the non-blocking line and the pin once sent", async () => {
+    const clock = newClock();
+    await startHub({ timers: clock, blockingPollMs: BLOCKING_TEST_MS });
+    const a = await enabled("a");
+    const release = fake.holdNext("sendMessage");
+    try {
+      const answer = ask([Q1]);
+      const catchUp = await a.next("catchUp");
+      a.send({ type: "caughtUp", id: catchUp.id });
+      const question = await polled();
+      await clock.advance(BLOCKING_TEST_MS);
+      expect(await answer).toMatchObject({ decision: "deny" });
+      release();
+      const pin = await waitFor(() => fake.callsOf("pinChatMessage")[0]);
+      const edit = edits().find(e => e.message_id === pin.message_id && String(e.text).includes(en.pollNonBlocking));
+      expect(keys(edit)).toEqual(keys(question));
+    } finally {
+      release();
+    }
+  });
+
+  test("an answer right after the conversion is not overwritten by the conversion's edit", async () => {
+    const clock = newClock();
+    await startHub({ timers: clock, blockingPollMs: BLOCKING_TEST_MS });
+    const a = await enabled("a");
+    const answer = ask([Q1]);
+    const catchUp = await a.next("catchUp");
+    a.send({ type: "caughtUp", id: catchUp.id });
+    const question = await shown();
+    const id = fake.lastMessageId;
+    const release = fake.holdNext("editMessageText");
+    try {
+      await clock.advance(BLOCKING_TEST_MS);
+      expect(await answer).toMatchObject({ decision: "deny" });
+      press(dataOf(question, 0), id);
+      await a.nextNew("inbound");
+      // The fake records a call on arrival, so the order shows in what has started: while the conversion edit
+      // runs, neither the pin nor the outcome edit, which waits for the pin, has begun.
+      expect(fake.callsOf("pinChatMessage")).toEqual([]);
+      expect(edits().filter(e => e.message_id === id)).toHaveLength(1);
+      release();
+      await waitFor(() => edits().filter(e => e.message_id === id).length === 2);
+      await settle();
+      const last = edits().filter(e => e.message_id === id).at(-1);
+      expect(String(last?.text)).toContain("Red");
+      expect(rows(last)).toEqual([]);
+    } finally {
+      release();
+    }
+  });
 
   test("non-blocking questions move their pin and unpin when answered", async () => {
     await startHub();

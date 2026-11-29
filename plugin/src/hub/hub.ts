@@ -64,6 +64,8 @@ import { confirmationPromptId, MachineOutbox } from "./machine-outbox.ts";
 import { RigEvents, RIG_POLL_MS } from "./rig-events.ts";
 import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 
+// The 30 minutes are the user's request.
+const BLOCKING_POLL_MS = 30 * 60_000;
 // The queue id prefix of the start notice, "starting the session".
 const LAUNCH_NOTICE = "launch-";
 // CLAUDE_CODE_ENTRYPOINT of a window started in the terminal; such a window is on by default.
@@ -224,6 +226,8 @@ export type HubOptions = {
   batchMaxMs?: number;
   // How long a question waits for its window to catch up.
   catchUpMs?: number;
+  // How long a blocking poll waits for its answer before it becomes non-blocking.
+  blockingPollMs?: number;
   // Where Claude Code keeps transcripts, to find the cwd of a session the hub
   // has not recorded one for.
   projectsDir?: string;
@@ -313,6 +317,7 @@ export class Hub {
   // Open polls, by the key in their buttons' data: at most one blocking (AskUserQuestion) poll per session,
   // and any number of non-blocking (tg_ask) ones.
   private polls = new Map<string, Poll>();
+  private blockingPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private pollDeliveries = new Map<string, PollDelivery>();
   private pollEffectRecords = new Map<string, PollEffects>();
   private effectWork = new Map<string, Promise<void>>();
@@ -1107,11 +1112,26 @@ ${msg.text}`);
     return new Promise(resolve => {
       const p: Poll = { key, sessionId, questions, answers: {}, index: 0, checked: new Set(), messageIds: [], outcomes: [], taken: [], blocking: true, armed: false, done: false, resolve };
       this.polls.set(key, p);
+      const duration = this.opts.blockingPollMs ?? BLOCKING_POLL_MS;
+      this.blockingPollTimers.set(key, this.setTimer(() => {
+        this.blockingPollTimers.delete(key);
+        if (p.done || !p.blocking) return;
+        p.blocking = false;
+        p.resolve({ decision: "deny", reason: `The user has not answered in ${duration / 60_000} minutes. The question stays open in Telegram as non-blocking question ${key}: go on with work that does not depend on it. Its answer will arrive as a telegram-hub message with question_id ${key} that repeats the questions; withdraw it with tg_withdraw if you no longer need it.` });
+        p.resolve = () => {};
+        this.saveOpenPolls();
+        this.log.info(`question poll ${key} of session ${sessionId} became non-blocking`);
+        const id = p.messageIds[p.index];
+        if (id !== undefined) {
+          this.showNonBlocking(p, id);
+          this.changePollPin(p, id, true);
+        }
+      }, duration));
       if (signal.aborted) {
         this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal));
         return;
       }
-      signal.addEventListener("abort", () => this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal)), { once: true });
+      signal.addEventListener("abort", () => { if (p.blocking) this.spawn(this.finishPoll(p, { decision: "none" }, this.m().pollMovedToTerminal)); }, { once: true });
       this.log.info(`question poll ${key} for session ${sessionId}: ${questions.length} question(s)`);
       this.spawn(this.catchUp(sessionId, key).then(() => {
         if (!p.done) this.queueQuestion(p);
@@ -1227,6 +1247,21 @@ ${msg.text}`);
     return p.blocking ? text : withOutcome(text, this.m().pollNonBlocking);
   }
 
+  // A blocking poll's question that became non-blocking gets the non-blocking line, buttons kept. The edit joins
+  // the poll's pin chain, which the outcome edits wait for, so a quick answer's edit is never overwritten by it.
+  private showNonBlocking(p: Poll, messageId: number): void {
+    const api = this.opts.api;
+    const groupId = this.opts.config().groupId;
+    if (!api || !groupId) return;
+    const f = this.pollText(p, p.index);
+    const buttons = questionButtons(this.m(), p);
+    const edit = (this.pollPins.get(p.key) ?? Promise.resolve()).then(async () => {
+      try { await api.editMessageText(groupId, messageId, f.text, f.entities, buttons); }
+      catch (e) { this.log.warn(`editing question ${p.key} failed: ${e}`); }
+    });
+    this.pollPins.set(p.key, edit);
+  }
+
   // Pin operations for one poll must finish in order, including when an
   // answer arrives before Telegram has finished pinning its question.
   private changePollPin(p: Poll, messageId: number, pin: boolean): void {
@@ -1286,6 +1321,8 @@ ${msg.text}`);
 
   private async finishPoll(p: Poll, decision: QuestionDecision, outcome: string, failure?: { status: "closed" | "rejected"; reason: string }): Promise<void> {
     if (p.done) return;
+    this.clearTimer(this.blockingPollTimers.get(p.key));
+    this.blockingPollTimers.delete(p.key);
     p.done = true;
     const currentMessage = p.messageIds[p.index];
     const unpin = new Set<number>();
@@ -1427,10 +1464,11 @@ ${msg.text}`);
       return;
     }
     if (p.messageIds[i] !== undefined) return;
-    const { text } = item;
     const buttons = outcome === undefined ? questionButtons(this.m(), p) : undefined;
-    const body = outcome === undefined ? text : `${text}\n\n${outcome}`;
-    const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendMessage(groupId, thread, body, item.silent, item.entities, buttons));
+    const wasBlocking = p.blocking;
+    const text = this.pollText(p, i);
+    const body = outcome === undefined ? text : withOutcome(text, outcome);
+    const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendMessage(groupId, thread, body.text, item.silent, body.entities, buttons));
     p.messageIds[i] = sent.message_id;
     const record = this.pollEffectRecords.get(key);
     if (record?.pendingIndex === i && record.outcome !== undefined) {
@@ -1441,6 +1479,8 @@ ${msg.text}`);
     }
     this.saveOpenPolls();
     if (!p.blocking && !p.done && p.index === i) {
+      // The poll stopped blocking while its question was on the way, so the question went with the blocking text.
+      if (wasBlocking) this.showNonBlocking(p, sent.message_id);
       const previous = p.messageIds.slice(0, i).findLast(id => id !== undefined);
       if (previous !== undefined) this.changePollPin(p, previous, false);
       this.changePollPin(p, sent.message_id, true);

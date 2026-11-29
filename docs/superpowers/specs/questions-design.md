@@ -90,6 +90,12 @@ reply context), "✖️ Poll cancelled" or "⌛ The poll was moved to the termin
 new one still arrives (the old hook died), the old blocking poll is closed as outdated. Open non-blocking polls
 (below) are not touched by it.
 
+**Timeout.** If a blocking poll is not fully answered within 30 minutes of being asked, it becomes non-blocking.
+The hook returns a denial explaining that the question remains open, naming its key, and telling the agent that
+the answer will arrive as a telegram-hub message with that `question_id` and can be withdrawn with `tg_withdraw`.
+Answers already given and any armed own-text answer stay with the poll. The current question gets the
+non-blocking line with its buttons kept and is pinned; a question still on its way gets them once it is sent.
+
 ## Non-blocking polls
 
 **Why.** A blocking poll stops the agent until the answer, even when it has other work that does not depend on
@@ -97,6 +103,9 @@ it. The agent chooses per question: `AskUserQuestion` when it cannot go on witho
 has independent work meanwhile. The answer of a non-blocking poll reaches the agent later as a message that
 carries the questions, all their options and the choice, so the agent needs no memory of what it asked, even
 after compaction.
+
+A blocking poll left without a complete answer for 30 minutes becomes one too (see **Timeout** above) and from then
+on follows the same rules as a poll opened with `tg_ask`.
 
 **Asking.** The plugin tool `tg_ask` takes the same `questions` as `AskUserQuestion` (1–4 questions, 2–4
 options each, `multiSelect`, `preview`). The text the agent wrote before the call goes to the topic first, as
