@@ -25,8 +25,11 @@ $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 # A logon trigger cannot take a repetition directly: borrow one.
 $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $CheckEveryMinutes)).Repetition
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+# Task Scheduler runs a task below normal priority by default (7), and the sessions the hub starts inherit it: a busy
+# CPU then stalls the hub and its sessions for minutes. 4 is the normal priority class, like a session in a terminal.
+$NormalPriority = 4
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
-    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority $NormalPriority
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
     -Description 'telegram-hub: Telegram hub for Claude Code sessions' -Force | Out-Null
