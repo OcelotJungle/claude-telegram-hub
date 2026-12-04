@@ -1,116 +1,84 @@
-// A rich formatted message (Bot API 10.1, Message.rich_message) as Markdown
-// for the agent. Telegram sends a pasted document this way: a tree of blocks
-// (paragraphs, headings, lists, tables, media) instead of text and entities.
-// Kinds of block or text this file does not know show what text they carry.
-// The tree is read field by field: @gramio/types leaves out forms of rich
-// text the Bot API allows.
-import { arr, field, isObject, str } from "../shared/guards.ts";
+// Rich messages contain structured blocks; render them as Markdown for the agent.
+import type { RichBlock, RichButton, RichCaption, RichListItem, RichMessage, RichText } from "./telegram.ts";
 
 const MAX_HEADING = 6;
 
-// The part of Message.rich_message this file reads.
-export type RichMessage = { blocks: unknown };
-
-// Local paths of the photos the hub downloaded, by file_id.
+// Photo references mapped to local paths after download.
 type Paths = ReadonlyMap<string, string>;
 
-// A photo found in `paths` is named by its local path, any other file by its
-// file_id, which download_attachment takes.
+// Render structured content as Markdown, naming downloaded photos by local path.
 export function richToMarkdown(m: RichMessage, paths: Paths = new Map()): string {
   return blocks(m.blocks, paths);
 }
 
-// The file_id of the largest size of every photo, for the hub to download.
 export function richPhotos(m: RichMessage): string[] {
-  const found: string[] = [];
-  const walk = (v: unknown): void => {
-    if (Array.isArray(v)) return v.forEach(walk);
-    if (!isObject(v)) return;
-    if (v.type === "photo") {
-      const best = largest(v.photo);
-      if (best) found.push(best);
-    }
-    Object.values(v).forEach(walk);
-  };
-  walk(m.blocks);
-  return found;
+  return m.photos;
 }
 
-// The file_id of the last, largest, of a photo's sizes.
-function largest(sizes: unknown): string | undefined {
-  return str(field(arr(sizes).at(-1), "file_id"));
+function blocks(list: RichBlock[], paths: Paths): string {
+  return list.map(b => block(b, paths)).filter(s => s !== "").join("\n\n");
 }
 
-function blocks(list: unknown, paths: Paths): string {
-  return arr(list)
-    .map(b => block(b, paths))
-    .filter(s => s !== "")
-    .join("\n\n");
-}
-
-function block(b: unknown, paths: Paths): string {
-  if (!isObject(b)) return "";
-  const t = (key = "text") => text(b[key]);
-  const type = str(b.type) ?? "";
+function block(b: RichBlock, paths: Paths): string {
+  const type = b.kind;
   switch (type) {
     case "paragraph":
     case "footer":
-      return t();
+      return text(b.text);
     case "heading":
-      return `${"#".repeat(Math.min(Math.max(Number(b.size) || 1, 1), MAX_HEADING))} ${t()}`;
+      return `${"#".repeat(Math.min(Math.max(Number(b.size) || 1, 1), MAX_HEADING))} ${text(b.text)}`;
     case "pre":
-      return `\`\`\`${str(b.language) ?? ""}\n${t()}\n\`\`\``;
+      return `\`\`\`${b.language ?? ""}\n${text(b.text)}\n\`\`\``;
     case "divider":
       return "---";
-    case "mathematical_expression":
+    case "mathematicalExpression":
       return `$$\n${b.expression}\n$$`;
     case "anchor":
     case "thinking":
       return "";
     case "list":
-      return arr(b.items).map(i => listItem(i, paths)).join("\n");
+      return b.items.map(i => listItem(i, paths)).join("\n");
     case "blockquote":
       return quote(blocks(b.blocks, paths), b.credit);
-    case "expandable_blockquote":
+    case "expandableBlockquote":
     case "pullquote":
-      return quote(t(), b.credit);
+      return quote(text(b.text), b.credit);
     case "collage":
     case "slideshow":
       return withCaption(blocks(b.blocks, paths), b.caption);
     case "table":
       return table(b.cells);
     case "details":
-      return [`**${t("summary")}**`, blocks(b.blocks, paths)].filter(Boolean).join("\n\n");
+      return [`**${text(b.summary)}**`, blocks(b.blocks, paths)].filter(Boolean).join("\n\n");
     case "map":
-      return withCaption(`(map: ${field(b.location, "latitude")}, ${field(b.location, "longitude")})`, b.caption);
+      return withCaption(`(map: ${b.location?.latitude}, ${b.location?.longitude})`, b.caption);
     case "buttons":
-      return arr(b.buttons).map(button).join(" · ");
+      return b.buttons.map(button).join(" · ");
     case "photo": {
-      const id = largest(b.photo);
+      const id = b.photo.at(-1)?.reference;
       const path = id === undefined ? undefined : paths.get(id);
       return withCaption(path ? `(photo: ${path})` : media("photo", undefined, id), b.caption);
     }
     case "video":
     case "animation":
     case "audio":
-    case "voice_note":
+    case "voiceNote":
     case "document": {
-      const f = b[type];
-      const name = str(field(f, "title")) ?? str(field(f, "file_name"));
-      return withCaption(media(type.replace("_", " "), name, str(field(f, "file_id"))), b.caption);
+      const f = b.file;
+      const name = f?.title ?? f?.name;
+      return withCaption(media(type === "voiceNote" ? "voice note" : type, name, f?.reference), b.caption);
     }
-    default:
-      return "text" in b ? t() : blocks(b.blocks, paths);
+    case "unknown":
+      return b.text !== undefined ? text(b.text) : blocks(b.blocks, paths);
   }
 }
 
 // The label comes from Telegram ("1.", "•", "a)"); what follows it is indented
 // to line up under the first line.
-function listItem(item: unknown, paths: Paths): string {
-  if (!isObject(item)) return "";
-  const label = str(item.label) || "-";
-  const box = item.has_checkbox ? (item.is_checked ? "[x] " : "[ ] ") : "";
-  const body = arr(item.blocks)
+function listItem(item: RichListItem, paths: Paths): string {
+  const label = item.label || "-";
+  const box = item.hasCheckbox ? (item.isChecked ? "[x] " : "[ ] ") : "";
+  const body = item.blocks
     .map(b => block(b, paths))
     .filter(s => s !== "")
     .join("\n");
@@ -118,64 +86,64 @@ function listItem(item: unknown, paths: Paths): string {
   return `${label} ${box}${body.split("\n").join(`\n${pad}`)}`;
 }
 
+// Other files retain their reference for download_attachment to fetch.
 export function media(kind: string, name: string | undefined, fileId: string | undefined): string {
   return `(${kind}${name ? `: ${name}` : ""}${fileId ? `, file_id: ${fileId}` : ""})`;
 }
 
-function quote(body: string, credit: unknown): string {
+function quote(body: string, credit: RichText | undefined): string {
   const lines = body.split("\n");
   const by = text(credit);
   if (by) lines.push(`— ${by}`);
   return lines.map(l => (l ? `> ${l}` : ">")).join("\n");
 }
 
-function withCaption(body: string, caption: unknown): string {
-  if (!isObject(caption)) return body;
+function withCaption(body: string, caption: RichCaption | undefined): string {
+  if (!caption) return body;
   const parts = [text(caption.text), caption.credit === undefined ? "" : `— ${text(caption.credit)}`].filter(Boolean);
   return parts.length ? `${body} ${parts.join(" ")}` : body;
 }
 
-function table(rows: unknown): string {
-  const cells = arr(rows).map(r => arr(r).map(c => text(field(c, "text"))));
+function table(rows: RichText[][]): string {
+  const cells = rows.map(r => r.map(text));
   if (!cells.length) return "";
   const width = Math.max(...cells.map(r => r.length));
   const line = (r: string[]) => `| ${Array.from({ length: width }, (_, i) => (r[i] ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ")).join(" | ")} |`;
   return [line(cells[0] ?? []), `| ${Array(width).fill("---").join(" | ")} |`, ...cells.slice(1).map(line)].join("\n");
 }
 
-function button(b: unknown): string {
-  const label = text(field(b, "text"));
-  const url = str(field(b, "url"));
+function button(b: RichButton | undefined): string {
+  const label = text(b?.text);
+  const url = b?.url;
   return url ? `[${label}](${url})` : label;
 }
 
-function text(t: unknown): string {
+function text(t: RichText | undefined): string {
   if (typeof t === "string") return t;
   if (Array.isArray(t)) return t.map(text).join("");
-  if (!isObject(t)) return "";
-  const inner = () => text(t.text);
-  switch (t.type) {
+  if (!t) return "";
+  switch (t.kind) {
     case "bold":
-      return `**${inner()}**`;
+      return `**${text(t.text)}**`;
     case "italic":
-      return `*${inner()}*`;
+      return `*${text(t.text)}*`;
     case "strikethrough":
-      return `~~${inner()}~~`;
+      return `~~${text(t.text)}~~`;
     case "code":
-      return `\`${inner()}\``;
+      return `\`${text(t.text)}\``;
     case "url": {
-      const label = inner();
+      const label = text(t.text);
       return label === t.url ? label : `[${label}](${t.url})`;
     }
-    case "custom_emoji":
-      return String(t.alternative_text ?? "");
-    case "mathematical_expression":
+    case "customEmoji":
+      return String(t.alternativeText ?? "");
+    case "mathematicalExpression":
       return `$${t.expression}$`;
     case "button":
       return button(t.button);
     case "anchor":
       return "";
-    default:
-      return inner();
+    case "unknown":
+      return text(t.text);
   }
 }

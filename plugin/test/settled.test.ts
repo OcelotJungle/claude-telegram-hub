@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { join } from "path";
 import { Hub } from "../src/hub/hub.ts";
-import { TelegramApi } from "../src/hub/telegram.ts";
+import { BotApi } from "../src/hub/bot-api.ts";
 import { PROTOCOL_VERSION } from "../src/shared/protocol.ts";
 import { platformFor } from "../src/shared/platform.ts";
 import { FakeTelegram, topicMsg } from "./fake-telegram.ts";
@@ -35,7 +35,7 @@ function startHub(timers?: ReturnType<typeof manualClock>): void {
     filesDir: join(dir, "outbox-files"),
     inboxDir: join(dir, "inbox"),
     idleMs: IDLE_MS,
-    api: new TelegramApi({ token: fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, networkRetryMs: 5, deadlineMs: 500, groupPace: NO_PACE, timers: noAttemptTimeouts }),
+    api: new BotApi({ token: fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, networkRetryMs: 5, deadlineMs: 500, groupPace: NO_PACE, timers: noAttemptTimeouts }),
     config: () => ({ groupId: GROUP, allowFrom: [ME], turnEndChime: "" }),
     pollTimeoutSec: 1,
     pollRetryBaseMs: 10,

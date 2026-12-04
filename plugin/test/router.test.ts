@@ -1,15 +1,18 @@
-import type { Update } from "../src/hub/telegram.ts";
+import type { Message, Update } from "../src/hub/telegram.ts";
 
 import { describe, expect, test } from "bun:test";
 import { join } from "path";
 import { autocompactArg, hubCommandOf, machineCommandOf, routeUpdate } from "../src/hub/router.ts";
 import { SessionStore } from "../src/hub/sessions.ts";
-import { topicMsg } from "./fake-telegram.ts";
 import { tempDir } from "./helpers.ts";
 
 const GROUP = "-1001";
 const ME = "123456789";
 const cfg = { groupId: GROUP, allowFrom: [ME] };
+
+function topicMsg(options: { chatId: string; threadId?: number; isTopic?: boolean; fromId: string; text?: string; extra?: Partial<Message> }): Update {
+  return { message: { id: 1, date: 0, chat: { id: Number(options.chatId), type: "supergroup" }, sender: { id: Number(options.fromId), isBot: false, firstName: "User" }, topicId: options.isTopic === false ? undefined : options.threadId, text: options.text, serviceFields: [], ...options.extra } };
+}
 
 function setup() {
   const store = new SessionStore(join(tempDir(), "sessions.json"));
@@ -64,32 +67,32 @@ describe("routeUpdate", () => {
 
   test("bot senders are ignored", () => {
     const { route } = setup();
-    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, text: "hi", extra: { from: { id: Number(ME), is_bot: true, first_name: "Bot" } } });
+    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, text: "hi", extra: { sender: { id: Number(ME), isBot: true, firstName: "Bot" } } });
     expect(route(u).action).toBe("ignore");
   });
 
   test("service messages without content are ignored", () => {
     const { route } = setup();
-    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { forum_topic_edited: { name: "x" } } });
+    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { serviceFields: ["forumTopicEdited"] } });
     expect(route(u).action).toBe("ignore");
   });
 
   // A kind of message the hub does not know yet shows in the log by its fields.
   test("the reason names the fields of a message without content, not the envelope", () => {
     const { route } = setup();
-    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { forum_topic_edited: { name: "x" }, reply_to_message: {} } });
-    expect(route(u)).toEqual({ action: "ignore", reason: "service message (fields: forum_topic_edited)" });
+    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { serviceFields: ["forumTopicEdited"] } });
+    expect(route(u)).toEqual({ action: "ignore", reason: "service message (fields: forumTopicEdited)" });
   });
 
   test("a rich message (Bot API 10.1) is delivered", () => {
     const { route } = setup();
-    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { rich_message: { blocks: [{ type: "paragraph", text: "hi" }] } } });
+    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { rich: { blocks: [], photos: [] } } });
     expect(route(u).action).toBe("deliver");
   });
 
   test("photo without caption is delivered", () => {
     const { route } = setup();
-    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { photo: [{ file_id: "p", file_unique_id: "u" }] } });
+    const u = topicMsg({ chatId: GROUP, threadId: 10, fromId: ME, extra: { photo: { reference: "p" } } });
     expect(route(u).action).toBe("deliver");
   });
 
@@ -100,7 +103,7 @@ describe("routeUpdate", () => {
 
   test("update without a message is ignored", () => {
     const { route } = setup();
-    expect(route({ update_id: 1 }).action).toBe("ignore");
+    expect(route({}).action).toBe("ignore");
   });
 });
 

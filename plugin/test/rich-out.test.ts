@@ -71,8 +71,8 @@ describe("agent Markdown to rich blocks", () => {
       {
         type: "list",
         items: [
-          { blocks: [{ type: "paragraph", text: "\u0441\u0434\u0435\u043b\u0430\u043d\u043e" }], has_checkbox: true, is_checked: true },
-          { blocks: [{ type: "paragraph", text: "\u043d\u0435\u0442" }], has_checkbox: true },
+          { blocks: [{ type: "paragraph", text: "\u0441\u0434\u0435\u043b\u0430\u043d\u043e" }], hasCheckbox: true, isChecked: true },
+          { blocks: [{ type: "paragraph", text: "\u043d\u0435\u0442" }], hasCheckbox: true },
         ],
       },
     ]);
@@ -84,16 +84,16 @@ describe("agent Markdown to rich blocks", () => {
         type: "table",
         cells: [
           [
-            { text: "\u041a\u043e\u043c\u043c\u0438\u0442", is_header: true, align: "center", valign: "middle" },
-            { text: "\u0427\u0442\u043e", is_header: true, align: "right", valign: "middle" },
+            { text: "\u041a\u043e\u043c\u043c\u0438\u0442", isHeader: true, align: "center", valign: "middle" },
+            { text: "\u0427\u0442\u043e", isHeader: true, align: "right", valign: "middle" },
           ],
           [
             { text: { type: "code", text: "2cca113" }, align: "left", valign: "middle" },
             { text: "\u043b\u043e\u0433", align: "right", valign: "middle" },
           ],
         ],
-        is_bordered: true,
-        is_striped: true,
+        isBordered: true,
+        isStriped: true,
       },
     ]);
   });

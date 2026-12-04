@@ -19,10 +19,10 @@ export function countMatches(text: string, pattern: RegExp): number {
   return count;
 }
 
-// A TelegramApi built in a test file: its options up to the first closing `})`.
-const API_CONSTRUCTION = /new TelegramApi\(\{[^]*?\}\)/g;
+// A BotApi built in a test file: its options up to the first closing `})`.
+const API_CONSTRUCTION = /new BotApi\(\{[^]*?\}\)/g;
 
-// How many TelegramApi objects in `text` talk to the fake server without `timers`. Such an api times an
+// How many BotApi objects in `text` talk to the fake server without `timers`. Such an api times an
 // attempt out on the real clock, which races the fake's real I/O and aborts a healthy request under CPU load.
 export function apisWithoutTimers(text: string): number {
   const code = text.split("\n").filter(line => !COMMENT_LINE.test(line)).join("\n");

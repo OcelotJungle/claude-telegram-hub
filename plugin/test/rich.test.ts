@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { mapUpdate, updateSchema } from "../src/hub/bot-api.ts";
 import { richPhotos, richToMarkdown } from "../src/hub/rich.ts";
 
-const md = (...blocks: unknown[]) => richToMarkdown({ blocks });
+const mapped = (blocks: unknown[]) => {
+  const update = updateSchema.parse({ update_id: 1, message: { message_id: 1, chat: { id: 1 }, rich_message: { blocks } } });
+  const rich = mapUpdate(update).message?.rich;
+  if (!rich) throw new Error("missing rich message");
+  return rich;
+};
+const md = (...blocks: unknown[]) => richToMarkdown(mapped(blocks));
 
 describe("rich message to Markdown", () => {
   // A Markdown file pasted into Telegram, as Bot API 10.1 describes it.
@@ -103,7 +110,7 @@ describe("rich message to Markdown", () => {
 
   test("a downloaded photo is named by its local path", () => {
     const photo = { type: "photo", photo: [{ file_id: "p1" }, { file_id: "p2" }] };
-    expect(richToMarkdown({ blocks: [photo] }, new Map([["p2", "C:\\inbox\\p.jpg"]]))).toBe("(photo: C:\\inbox\\p.jpg)");
+    expect(richToMarkdown(mapped([photo]), new Map([["p2", "C:\\inbox\\p.jpg"]]))).toBe("(photo: C:\\inbox\\p.jpg)");
   });
 
   test("the photos to download: the largest size of each, wherever it sits", () => {
@@ -117,7 +124,7 @@ describe("rich message to Markdown", () => {
         { type: "photo", photo: [] },
       ],
     };
-    expect(richPhotos(m)).toEqual(["a", "b", "c", "d"]);
+    expect(richPhotos(mapped(m.blocks))).toEqual(["a", "b", "c", "d"]);
   });
 
   test("a kind of block or text Telegram adds later still shows its text", () => {

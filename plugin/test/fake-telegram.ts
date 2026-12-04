@@ -2,10 +2,10 @@
 // getUpdates (with the real "terminated by other getUpdates request" conflict),
 // sendMessage, sendRichMessage, media uploads (multipart), forum topics, getFile and file download.
 import type { Server, TCPSocketListener } from "bun";
-import type { Update } from "../src/hub/telegram.ts";
+import type { WireUpdate as Update } from "../src/hub/bot-api.ts";
 
 import { z } from "zod";
-import { updateSchema } from "../src/hub/telegram.ts";
+import { updateSchema } from "../src/hub/bot-api.ts";
 import { arr, field, isObject } from "../src/shared/guards.ts";
 
 // Request params as the bot sent them.

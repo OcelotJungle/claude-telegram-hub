@@ -3,16 +3,7 @@ import type { SessionStore } from "./sessions.ts";
 import type { Message, Update } from "./telegram.ts";
 import type { MachineCommand } from "./rig.ts";
 
-import { z } from "zod";
 import { MILLION, THOUSAND } from "../shared/tokens.ts";
-
-// Fields every message may carry, whatever its kind.
-const ENVELOPE = new Set([
-  "message_id", "date", "edit_date", "chat", "from", "sender_chat", "message_thread_id", "is_topic_message",
-  "reply_to_message", "external_reply", "quote", "forward_origin", "via_bot", "author_signature", "has_protected_content",
-]);
-// Telegram reserves forum topic 1 for General, which may carry a thread id.
-const GENERAL_TOPIC_ID = 1;
 
 export type Route =
   | { action: "ignore"; reason: string }
@@ -26,28 +17,20 @@ export function routeUpdate(u: Update, cfg: Pick<Config, "groupId" | "allowFrom"
   const m = u.message;
   if (!m) return ignore("no message");
   if (!cfg.groupId || String(m.chat.id) !== cfg.groupId) return ignore(`chat ${m.chat.id} is not the group`);
-  if (!m.from || m.from.is_bot) return ignore("bot or anonymous sender");
-  if (!cfg.allowFrom.includes(String(m.from.id))) return ignore(`sender ${m.from.id} not allowed`);
+  if (!m.sender || m.sender.isBot) return ignore("bot or anonymous sender");
+  if (!cfg.allowFrom.includes(String(m.sender.id))) return ignore(`sender ${m.sender.id} not allowed`);
   if (m.text && machineCommandOf(m.text, botUsername)) {
-    const topicId = m.is_topic_message === true && m.message_thread_id !== GENERAL_TOPIC_ID ? m.message_thread_id : undefined;
+    const topicId = m.topicId;
     if (topicId === undefined || sessions.findByTopic(topicId)) return { action: "machine", ...(topicId === undefined ? {} : { topicId }) };
   }
-  if (m.is_topic_message !== true || m.message_thread_id == null) return ignore("not in a topic");
-  if (!hasContent(m)) return ignore(`service message (fields: ${Object.keys(m).filter(k => !ENVELOPE.has(k)).join(", ")})`);
-  const topicId = m.message_thread_id;
+  if (m.topicId === undefined) return ignore("not in a topic");
+  if (!hasContent(m)) return ignore(`service message (fields: ${m.serviceFields.join(", ")})`);
+  const topicId = m.topicId;
   const sessionId = sessions.findByTopic(topicId);
   if (!sessionId) return ignore(`topic ${topicId} has no session`);
   if (!isConnected(sessionId)) return { action: "inactive", sessionId, topicId };
   return { action: "deliver", sessionId, topicId };
 }
-
-// What the hub uses of a button press.
-const callbackSchema = z.object({
-  id: z.string(),
-  from: z.object({ id: z.number() }),
-  data: z.string().optional(),
-  message: z.object({ message_id: z.number(), chat: z.object({ id: z.number() }) }).optional(),
-});
 
 export type CallbackRoute =
   | { action: "ignore"; reason: string; id?: string }
@@ -56,13 +39,12 @@ export type CallbackRoute =
 // A press counts only on a message of the bot in the group, by an allowed
 // sender; the same rule as for messages.
 export function routeCallback(u: Update, cfg: Config): CallbackRoute | undefined {
-  if (u.callback_query === undefined) return undefined;
-  const parsed = callbackSchema.safeParse(u.callback_query);
-  if (!parsed.success) return { action: "ignore", reason: "callback query of an unknown shape" };
-  const q = parsed.data;
-  if (!q.message || !cfg.groupId || String(q.message.chat.id) !== cfg.groupId) return { action: "ignore", reason: "button press outside the group", id: q.id };
-  if (!cfg.allowFrom.includes(String(q.from.id))) return { action: "ignore", reason: `button press by ${q.from.id}, not allowed`, id: q.id };
-  return { action: "press", id: q.id, data: q.data ?? "", messageId: q.message.message_id, fromId: String(q.from.id) };
+  if (u.invalidButtonPress) return { action: "ignore", reason: "callback query of an unknown shape" };
+  const q = u.buttonPress;
+  if (!q) return undefined;
+  if (!q.message || !cfg.groupId || String(q.message.chatId) !== cfg.groupId) return { action: "ignore", reason: "button press outside the group", id: q.id };
+  if (!cfg.allowFrom.includes(String(q.senderId))) return { action: "ignore", reason: `button press by ${q.senderId}, not allowed`, id: q.id };
+  return { action: "press", id: q.id, data: q.data, messageId: q.message.id, fromId: String(q.senderId) };
 }
 
 // A command the hub runs itself, maybe `@<this bot>`, then arguments. Anything else,
@@ -115,5 +97,5 @@ function ignore(reason: string): Route {
 }
 
 function hasContent(m: Message): boolean {
-  return Boolean(m.text || m.caption || m.rich_message || m.photo || m.document || m.voice || m.audio || m.video || m.video_note || m.sticker);
+  return Boolean(m.text || m.caption || m.rich || m.photo || m.document || m.voice || m.audio || m.video || m.videoNote || m.sticker);
 }

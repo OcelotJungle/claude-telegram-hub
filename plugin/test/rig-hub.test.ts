@@ -4,6 +4,7 @@ import type { RigOutput } from "../src/hub/rig.ts";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { mapUpdate } from "../src/hub/bot-api.ts";
 import { Hub } from "../src/hub/hub.ts";
 import { saveRuns } from "../src/hub/exec-runs.ts";
 import { EXEC_CARD_MS, EXEC_CHECK_MS, EXEC_MAX_AGE_MS } from "../src/hub/exec.ts";
@@ -50,11 +51,11 @@ function fixture(extra: Partial<HubOptions> = {}) {
   let output: RigOutput = { code: 0, stdout: JSON.stringify({ features: [] }), stderr: "" };
   api.sendMessage = async (_chat, topic, text, silent) => {
     if (offline) throw new Error("offline");
-    texts.push({ text, topic, silent }); order.push(text); return { message_id: texts.length };
+    texts.push({ text, topic, silent }); order.push(text); return { messageId: texts.length };
   };
   api.editMessageText = async (_chat, _id, text) => { if (offline) throw new Error("offline"); texts.push({ text }); };
-  api.setMyCommands = async commands => { menus.push(commands.map(command => command.command)); return true; };
-  api.answerCallbackQuery = async (_id, text) => { answers.push(text ?? ""); };
+  api.setCommands = async commands => { menus.push(commands.map(command => command.command)); return true; };
+  api.answerButtonPress = async (_id, text) => { answers.push(text ?? ""); };
   api.removeKeyboard = async (_chat, id) => { removed.push(id); return true; };
   const options: HubOptions = {
     port: 0, api, idleMs: 0, sessionsFile: join(dir, "sessions.json"), outboxFile: join(dir, "outbox.json"),
@@ -68,7 +69,7 @@ function fixture(extra: Partial<HubOptions> = {}) {
   hub["running"] = true;
   hub["store"].set("session", { title: "Test", project: "test", topicId: TOPIC, enabled: true, cwd: dir });
   // `intake` is what the poll loop waits for; `update` also waits for the machine command it started.
-  const intake = (text: string, from = USER, topic?: number) => hub["handleUpdate"](api, topicMsg({ chatId: GROUP, fromId: from, threadId: topic, text }));
+  const intake = (text: string, from = USER, topic?: number) => hub["handleUpdate"](api, mapUpdate(topicMsg({ chatId: GROUP, fromId: from, threadId: topic, text })));
   const update = async (text: string, from = USER, topic?: number) => { await intake(text, from, topic); await settled(hub); };
   return { hub, options, api, dir, clock, texts, order, exec, answers, menus, removed, update, intake, track,
     offline: (next: boolean) => { offline = next; }, output: (next: RigOutput) => { output = next; } };
@@ -234,7 +235,7 @@ test("telegram disable rejects a stranger and starts only after recovery instruc
   const f = fixture();
   await f.update("/rig feature telegram disable");
   const key = must([...f.hub["disableConfirmations"].keys()][0]);
-  const press = (fromId: string) => f.hub["handleUpdate"](f.api, buttonPress({ chatId: GROUP, fromId, messageId: 1, data: `rig-disable:${key}` }));
+  const press = (fromId: string) => f.hub["handleUpdate"](f.api, mapUpdate(buttonPress({ chatId: GROUP, fromId, messageId: 1, data: `rig-disable:${key}` })));
   await press(STRANGER);
   expect(f.exec.rigStarts).toEqual([]);
   f.offline(true);
@@ -346,7 +347,7 @@ test("a question button of a closed window is stale: the question goes to the te
   const poll = { ...pollFor("closed"), key: "ab12", questions: [{ question: "Pick", header: "Pick", multiSelect: false, options: [{ label: "A", description: "" }] }] };
   hub["polls"].set("ab12", poll);
   const answers: (string | undefined)[] = [];
-  f.api.answerCallbackQuery = async (_id, text) => { answers.push(text); return true; };
+  f.api.answerButtonPress = async (_id, text) => { answers.push(text); return true; };
   await hub["onPollPress"](f.api, GROUP, { id: "1", data: "q:ab12:0:1", messageId: 5, fromId: USER });
   expect(hub["polls"].size).toBe(0);
   expect(answers).toEqual([en.pollStale]);
@@ -407,7 +408,7 @@ test("the hub writes readiness only after its first successful getMe", async () 
   hub["running"] = true;
   let failures = 1;
   f.api.getMe = async () => { if (failures--) throw new Error("offline"); return { id: 1, username: "fake" }; };
-  f.api.getUpdates = async () => { hub["running"] = false; return []; };
+  f.api.receive = async () => { hub["running"] = false; };
   const polling = hub["pollLoop"](f.api);
   await turn();
   expect(existsSync(join(f.dir, "hub-ready.json"))).toBe(false);
@@ -480,7 +481,7 @@ test("an agent turn keeps the update idle gate closed", () => {
 test("a failed menu registration is retried until Telegram accepts the current state", async () => {
   const f = fixture();
   let attempts = 0;
-  f.api.setMyCommands = async commands => {
+  f.api.setCommands = async commands => {
     if (++attempts === 1) throw new Error("offline");
     f.menus.push(commands.map(command => command.command));
     return true;
@@ -528,7 +529,7 @@ const OLD_MESSAGE = { date: 0 };
 test("a stale rig command is not run: its card waits for a button press", async () => {
   const f = fixture();
   await f.clock.advance(EXEC_MAX_AGE_MS + 1);
-  await f.hub["handleUpdate"](f.api, topicMsg({ chatId: GROUP, fromId: USER, text: "/rig update", extra: OLD_MESSAGE }));
+  await f.hub["handleUpdate"](f.api, mapUpdate(topicMsg({ chatId: GROUP, fromId: USER, text: "/rig update", extra: OLD_MESSAGE })));
   await settled(f.hub);
   expect(f.exec.rigStarts).toEqual([]);
   expect(must(f.hub["execs"])["recs"].map(rec => rec.state)).toEqual(["pending"]);
@@ -538,11 +539,11 @@ test("a stale rig command is not run: its card waits for a button press", async 
 
 test("a stale disable confirmation button does not start rig", async () => {
   const f = fixture();
-  await f.hub["handleUpdate"](f.api, topicMsg({ chatId: GROUP, fromId: USER, text: "/rig feature telegram disable", extra: OLD_MESSAGE }));
+  await f.hub["handleUpdate"](f.api, mapUpdate(topicMsg({ chatId: GROUP, fromId: USER, text: "/rig feature telegram disable", extra: OLD_MESSAGE })));
   await settled(f.hub);
   const key = must([...f.hub["disableConfirmations"].keys()][0]);
   await f.clock.advance(EXEC_MAX_AGE_MS + 1);
-  await f.hub["handleUpdate"](f.api, buttonPress({ chatId: GROUP, fromId: USER, messageId: 1, data: `rig-disable:${key}` }));
+  await f.hub["handleUpdate"](f.api, mapUpdate(buttonPress({ chatId: GROUP, fromId: USER, messageId: 1, data: `rig-disable:${key}` })));
   expect(f.answers.at(-1)).toContain(en.rigConfirmOutdated);
   expect(f.exec.rigStarts).toEqual([]);
   expect(f.hub["disableConfirmations"].size).toBe(0);
@@ -554,7 +555,7 @@ test("a fresh disable confirmation press starts rig", async () => {
   const f = fixture();
   await f.update("/rig feature telegram disable");
   const key = must([...f.hub["disableConfirmations"].keys()][0]);
-  await f.hub["handleUpdate"](f.api, buttonPress({ chatId: GROUP, fromId: USER, messageId: 1, data: `rig-disable:${key}` }));
+  await f.hub["handleUpdate"](f.api, mapUpdate(buttonPress({ chatId: GROUP, fromId: USER, messageId: 1, data: `rig-disable:${key}` })));
   expect(f.exec.rigStarts).toEqual([["feature", "telegram", "disable"]]);
 });
 
@@ -564,6 +565,6 @@ test("pruning old exec records cannot repeat an already handled machine command"
   const original = must(must(f.hub["execs"])["recs"][0]);
   saveRuns(must(f.options.execRunsFile), []);
   const resumed = f.track(new Hub(f.options));
-  resumed["launchRig"](["update"], { message_id: original.messageId }, { chatId: GROUP });
+  resumed["launchRig"](["update"], { id: original.messageId }, { chatId: GROUP });
   expect(f.exec.rigStarts).toHaveLength(1);
 });

@@ -1,11 +1,14 @@
 import type { HubOptions } from "../src/hub/hub.ts";
+import type { TelegramApi } from "../src/hub/telegram.ts";
 import type { RigOutput } from "../src/hub/rig.ts";
 import type { Language } from "../src/shared/i18n/index.ts";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { BotApi } from "../src/hub/bot-api.ts";
 import { EXEC_CHECK_MS } from "../src/hub/exec.ts";
+import { mapUpdate } from "../src/hub/bot-api.ts";
 import { Hub } from "../src/hub/hub.ts";
 import { arr, field } from "../src/shared/guards.ts";
 import { en } from "../src/shared/i18n/en.ts";
@@ -17,7 +20,6 @@ import { FakeTelegram, topicMsg } from "./fake-telegram.ts";
 import { memLogger, must, NO_PACE, offlineApi, tempDir, waitFor, wsClient } from "./helpers.ts";
 import { noAttemptTimeouts } from "./api-timers.ts";
 import { manualClock } from "./manual-clock.ts";
-import { TelegramApi } from "../src/hub/telegram.ts";
 
 const GROUP = "-1001";
 const ME = "123456789";
@@ -79,7 +81,7 @@ async function startHub(rig: FakeRig & { run(argv: string[]): RigOutput }, optio
     platform: platformFor("linux"), accountsAvailable: () => true, port: 0,
     sessionsFile: join(dir, "sessions.json"), outboxFile: join(dir, "outbox.json"), spoolDir: join(dir, "spool"), spoolScanMs: 50,
     filesDir: join(dir, "outbox-files"), inboxDir: join(dir, "inbox"), execRunsFile: join(dir, "exec-runs.json"), execClient: new FakeExec(),
-    api: new TelegramApi({ token: fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, networkRetryMs: 5, deadlineMs: 500, groupPace: NO_PACE, timers: noAttemptTimeouts }),
+    api: new BotApi({ token: fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, networkRetryMs: 5, deadlineMs: 500, groupPace: NO_PACE, timers: noAttemptTimeouts }),
     config: () => ({ groupId: GROUP, allowFrom: [ME], turnEndChime: "" }),
     idleMs: 60_000, pollTimeoutSec: 1, pollRetryBaseMs: 10, sendRetryBaseMs: 10, sendRetryMaxMs: 50,
     defaultConfigDir: "/profile", defaultAccount: async () => undefined,
@@ -203,16 +205,16 @@ const USER = "1234";
 const OTHER = "5678";
 
 // A hub with its own clock and an offline Telegram, like the rig tests.
-function fixture(extra: { runRig?: HubOptions["runRig"]; setMyCommands?: TelegramApi["setMyCommands"] } = {}) {
+function fixture(extra: { runRig?: HubOptions["runRig"]; setCommands?: TelegramApi["setCommands"] } = {}) {
   const root = tempDir();
   const clock = manualClock();
   const api = offlineApi();
   const texts: string[] = [];
   const exec = new FakeExec();
-  api.sendMessage = async (_chat, _topic, text) => { texts.push(text); return { message_id: texts.length }; };
+  api.sendMessage = async (_chat, _topic, text) => { texts.push(text); return { messageId: texts.length }; };
   api.editMessageText = async (_chat, _id, text) => { texts.push(text); };
-  api.setMyCommands = extra.setMyCommands ?? (async () => true);
-  api.answerCallbackQuery = async () => {};
+  api.setCommands = extra.setCommands ?? (async () => true);
+  api.answerButtonPress = async () => {};
   api.removeKeyboard = async () => true;
   const options: HubOptions = {
     port: 0, api, idleMs: 0, sessionsFile: join(root, "sessions.json"), outboxFile: join(root, "outbox.json"),
@@ -225,7 +227,7 @@ function fixture(extra: { runRig?: HubOptions["runRig"]; setMyCommands?: Telegra
   const machine = new Hub(options);
   machine["running"] = true;
   const update = async (text: string, from: string) => {
-    await machine["handleUpdate"](api, topicMsg({ chatId: GROUP, fromId: from, text }));
+    await machine["handleUpdate"](api, mapUpdate(topicMsg({ chatId: GROUP, fromId: from, text })));
     while (machine["machineTasks"].size) await Promise.all([...machine["machineTasks"]]);
   };
   const stop = () => {
@@ -282,7 +284,7 @@ describe("language reads and the bot menu", () => {
   test("a language change during a menu registration ends with the menu in the new language, without a later tick", async () => {
     const registered: string[][] = [];
     const releases: (() => void)[] = [];
-    const f = fixture({ setMyCommands: commands => {
+    const f = fixture({ setCommands: commands => {
       registered.push(commands.map(c => c.description));
       return new Promise<true>(resolve => { releases.push(() => resolve(true)); });
     } });

@@ -16,9 +16,9 @@ test("General omits the thread, retries and resumes durable messages after resta
   let fail = true;
   const sent: { thread?: number; silent: boolean; text: string }[] = [];
   api.sendMessage = async (_chat, thread, text, silent) => {
-    if (fail) throw new TelegramError(429, "try again");
+    if (fail) throw new TelegramError("flood", [], "try again");
     sent.push({ thread, text, silent });
-    return { message_id: sent.length };
+    return { messageId: sent.length };
   };
   const queue = new MachineOutbox(file, () => {});
   queue.post("event", { chatId: "-1001" }, "hello", true);
@@ -41,7 +41,7 @@ test("updating an in-flight card keeps the latest output and its original topic"
   let release = () => {};
   const pending = new Promise<void>(resolve => { release = resolve; });
   const edited: string[] = [];
-  api.sendMessage = async (_chat, topic) => { expect(topic).toBe(12); await pending; return { message_id: 99 }; };
+  api.sendMessage = async (_chat, topic) => { expect(topic).toBe(12); await pending; return { messageId: 99 }; };
   api.editMessageText = async (_chat, id, text) => { expect(id).toBe(99); edited.push(text); };
   queue.post("card", { chatId: "-1001", topicId: 12 }, "waiting", true, undefined, true);
   const sending = queue.flush(api);
@@ -58,11 +58,11 @@ test("an acknowledged edit replayed after a crash cannot block delivery forever"
   dirs.push(dir);
   const queue = new MachineOutbox(join(dir, "machine.json"), () => {});
   const api = offlineApi();
-  api.sendMessage = async () => ({ message_id: 1 });
+  api.sendMessage = async () => ({ messageId: 1 });
   queue.post("card", { chatId: "-1001" }, "old", true, undefined, true);
   await queue.flush(api);
   queue.post("card", { chatId: "-1001" }, "accepted before crash", true, undefined, true);
-  api.editMessageText = async () => { throw new TelegramError(400, "message is not modified"); };
+  api.editMessageText = async () => { throw new TelegramError("bad-request", ["not-modified"], "message is not modified"); };
   await queue.flush(api);
   expect(queue.size).toBe(0);
 });
@@ -85,10 +85,10 @@ test("a card that can no longer be edited is sent again, and the queue goes on",
   const { queue, api } = outbox(warnings);
   const sent: string[] = [];
   let id = 0;
-  api.sendMessage = async (_chat, _topic, text) => { sent.push(text); return { message_id: ++id }; };
+  api.sendMessage = async (_chat, _topic, text) => { sent.push(text); return { messageId: ++id }; };
   queue.post("card", { chatId: GROUP }, "first", true, undefined, true);
   await queue.flush(api);
-  api.editMessageText = async () => { throw new TelegramError(400, "Bad Request: message to edit not found"); };
+  api.editMessageText = async () => { throw new TelegramError("bad-request", [], "Bad Request: message to edit not found"); };
   queue.post("card", { chatId: GROUP }, "second", true, undefined, true);
   queue.post("after", { chatId: GROUP }, "behind it");
   await queue.flush(api);
@@ -107,9 +107,9 @@ test("a reply Telegram refuses for good is dropped with a log line and does not 
   const { queue, api } = outbox(warnings);
   const sent: string[] = [];
   api.sendMessage = async (_chat, _topic, text) => {
-    if (text === "to a deleted topic") throw new TelegramError(400, "Bad Request: message thread not found");
+    if (text === "to a deleted topic") throw new TelegramError("bad-request", [], "Bad Request: message thread not found");
     sent.push(text);
-    return { message_id: sent.length };
+    return { messageId: sent.length };
   };
   queue.post("lost", { chatId: GROUP, topicId: 5 }, "to a deleted topic");
   queue.post("next", { chatId: GROUP }, "next");
@@ -126,7 +126,7 @@ test("a log file that is gone is dropped with a log line and does not hold the q
   const warnings: string[] = [];
   const { queue, api, dir } = outbox(warnings);
   const sent: string[] = [];
-  api.sendMessage = async (_chat, _topic, text) => { sent.push(text); return { message_id: sent.length }; };
+  api.sendMessage = async (_chat, _topic, text) => { sent.push(text); return { messageId: sent.length }; };
   queue.post("log", { chatId: GROUP }, "", true, undefined, false, join(dir, "missing.log"));
   queue.post("next", { chatId: GROUP }, "next");
   await queue.flush(api);
@@ -139,8 +139,8 @@ test("a failure that may pass keeps the item and retries it", async () => {
   const warnings: string[] = [];
   const { queue, api } = outbox(warnings);
   const sent: string[] = [];
-  let failure: Error | undefined = new TelegramError(500, "Internal Server Error");
-  api.sendMessage = async (_chat, _topic, text) => { if (failure) throw failure; sent.push(text); return { message_id: sent.length }; };
+  let failure: Error | undefined = new TelegramError("server", [], "Internal Server Error");
+  api.sendMessage = async (_chat, _topic, text) => { if (failure) throw failure; sent.push(text); return { messageId: sent.length }; };
   queue.post("one", { chatId: GROUP }, "one");
   await queue.flush(api);
   expect(queue.size).toBe(1);
@@ -157,9 +157,9 @@ test("pieces already accepted are not sent again when a later piece fails", asyn
   const sent: string[] = [];
   let failAt: number | undefined = 1;
   api.sendMessage = async (_chat, _topic, text) => {
-    if (failAt === Number(text[0])) throw new TelegramError(429, "try again");
+    if (failAt === Number(text[0])) throw new TelegramError("flood", [], "try again");
     sent.push(text.slice(0, 1));
-    return { message_id: sent.length };
+    return { messageId: sent.length };
   };
   const paragraphs = Array.from({ length: LONG_PIECES }, (_, index) => `${index}${"x".repeat(PIECE_CHARS - 2)}`);
   queue.post("long", { chatId: GROUP }, paragraphs.join("\n\n"));
@@ -175,7 +175,7 @@ test("the messages of a confirmation that waits for a press stay remembered howe
   const { api, file } = outbox();
   const queue = new MachineOutbox(file, () => {}, REMEMBERED);
   let id = 0;
-  api.sendMessage = async () => ({ message_id: ++id });
+  api.sendMessage = async () => ({ messageId: ++id });
   const destination = { chatId: GROUP };
   const confirmation = { message: { message_id: 7 }, destination };
   queue.saveConfirmation("key", confirmation);
@@ -198,7 +198,7 @@ test("what the queue remembers about finished work is bounded", async () => {
   const { api, file } = outbox();
   const queue = new MachineOutbox(file, () => {}, REMEMBERED);
   let id = 0;
-  api.sendMessage = async () => ({ message_id: ++id });
+  api.sendMessage = async () => ({ messageId: ++id });
   const total = REMEMBERED + 3;
   for (let index = 0; index < total; index++) {
     queue.post(`card-${index}`, { chatId: GROUP }, "text", true, undefined, true);

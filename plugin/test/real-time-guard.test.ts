@@ -39,7 +39,7 @@ const SRC_ALLOWED: Record<string, Allowed> = {
   "hub/outbox.ts": { count: 1, reason: "file-name suffix of a corrupt file set aside, not timing" },
   "hub/poll-offset.ts": { count: 1, reason: "file-name suffix of a corrupt file set aside, not timing" },
   "hub/sessions.ts": { count: 1, reason: "file-name suffix of a corrupt file set aside, not timing" },
-  "hub/telegram.ts": { count: 1, reason: "file name of a downloaded file made unique, not timing" },
+  "hub/bot-api.ts": { count: 1, reason: "file name of a downloaded file made unique, not timing" },
   "plugin/plugin.ts": { count: 1, reason: "file name of a spooled message made unique, not timing" },
 };
 
@@ -53,13 +53,13 @@ test("a file is either allowed or to convert, never both", () => {
   expect(Object.keys(TO_CONVERT).filter(file => file in TEST_ALLOWED)).toEqual([]);
 });
 
-test("every TelegramApi aimed at the fake server carries timers, so no attempt times out on the real clock", () => {
+test("every BotApi aimed at the fake server carries timers, so no attempt times out on the real clock", () => {
   expect(scanApisWithoutTimers(TEST_DIR)).toEqual({});
 });
 
 test("the api scan finds an api for the fake without timers and ignores the ones with timers", () => {
   // Split so that this file does not contain the text the scan looks for.
-  const make = "new TelegramApi" + "(";
+  const make = "new BotApi" + "(";
   const bare = `${make}{ token: t, base: fake.url, groupPace: { count: 2, perMs: 5 } });`;
   const clocked = `${make}{ token: t, base: fake.url, timers: clock });`;
   const shorthand = `${make}{ token: t, base: fake.url, timers });`;

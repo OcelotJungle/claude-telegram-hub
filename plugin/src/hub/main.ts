@@ -6,7 +6,7 @@ import { apiBase, hubPort, idleMs, loadConfig, loadToken, paths } from "../share
 import { createLogger } from "../shared/log.ts";
 import { Hub } from "./hub.ts";
 import { installCrashLogging, installStopSignals, makeStop } from "./process-guard.ts";
-import { TelegramApi } from "./telegram.ts";
+import { BotApi } from "./bot-api.ts";
 
 const p = paths();
 const log = createLogger(p.logFile, "hub");
@@ -20,7 +20,6 @@ const hub = new Hub({
   outboxFile: p.outboxFile,
   cardsFile: p.cardsFile,
   pollsFile: p.pollsFile,
-  pollOffsetFile: p.pollOffsetFile,
   spoolDir: p.spoolDir,
   filesDir: p.filesDir,
   inboxDir: p.inboxDir,
@@ -29,7 +28,7 @@ const hub = new Hub({
   repository: join(import.meta.dir, "..", "..", ".."),
   // Every cswap profile links its projects/ here.
   projectsDir: join(homedir(), ".claude", "projects"),
-  api: token ? new TelegramApi({ token, base: apiBase(), log }) : undefined,
+  api: token ? new BotApi({ token, base: apiBase(), log, pollOffsetFile: p.pollOffsetFile }) : undefined,
   config: () => loadConfig(text => log.info(text)),
   // --always-on: started by the Task Scheduler (scripts/install-hub-task.ps1).
   idleMs: process.argv.includes("--always-on") ? 0 : idleMs(),

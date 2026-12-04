@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, trunc
 import { join } from "path";
 import { Hub } from "../src/hub/hub.ts";
 import { SessionStore } from "../src/hub/sessions.ts";
-import { TelegramApi } from "../src/hub/telegram.ts";
+import { BotApi } from "../src/hub/bot-api.ts";
 import { CHIME_MIN_TURN_MS, CONTINUE_PROMPT, cutLimitNote, filesRejectedPrompt, interruptPrompt, MAX_AUTO_CONTINUES, playConfiguredChime, PluginCore, STOP_ORDER } from "../src/plugin/plugin.ts";
 import { defaultTurnEndChime } from "../src/shared/chime.ts";
 import { catalogOf } from "../src/shared/i18n/index.ts";
@@ -197,7 +197,7 @@ beforeEach(async () => {
     outboxFile: join(state, "outbox.json"),
     filesDir: join(state, "outbox-files"),
     inboxDir: join(state, "inbox"),
-    api: new TelegramApi({ token: fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, groupPace: NO_PACE, timers: noAttemptTimeouts }),
+    api: new BotApi({ token: fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, groupPace: NO_PACE, timers: noAttemptTimeouts }),
     config: () => config,
     idleMs: 60_000,
     pollTimeoutSec: 1,

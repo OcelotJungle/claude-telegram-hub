@@ -1,8 +1,7 @@
 // What a topic message replies to, quotes or forwards, as plain lines before
 // its text for the agent, the way Telegram shows them: the reply first, then
 // a blank line, then the forward mark and the text.
-import type { TelegramChat, TelegramMessageOrigin, TelegramUser } from "@gramio/types";
-import type { Message } from "./telegram.ts";
+import type { Chat, Message, Origin, Person } from "./telegram.ts";
 
 import { richToMarkdown } from "./rich.ts";
 
@@ -10,11 +9,11 @@ import { richToMarkdown } from "./rich.ts";
 export const MAX_REPLY_CHARS = 300;
 
 // The media fields a message and an external reply share.
-type Media = Pick<Message, "photo" | "document" | "voice" | "audio" | "video" | "video_note" | "sticker">;
+type Media = Pick<Message, "photo" | "document" | "voice" | "audio" | "video" | "videoNote" | "sticker">;
 
 // botId is this bot's own user id: only its messages are "your message".
 export function withContext(m: Message, content: string, botId: number | undefined): string {
-  const forward = m.forward_origin ? `${forwardMark(m.forward_origin)}\n` : "";
+  const forward = m.forward ? `${forwardMark(m.forward)}\n` : "";
   const reply = replyBlock(m, botId);
   const body = `${forward}${content}`;
   // A lone "!" leaves no text: then the reply is all there is.
@@ -22,37 +21,37 @@ export function withContext(m: Message, content: string, botId: number | undefin
   return body ? `${reply}\n\n${body}` : reply;
 }
 
-function forwardMark(o: TelegramMessageOrigin): string {
+function forwardMark(o: Origin): string {
   const name = originName(o);
   return name ? `[forwarded from ${name}]` : "[forwarded]";
 }
 
 // Origin types newer than this code give no name.
-function originName(o: TelegramMessageOrigin): string | undefined {
-  switch (o.type) {
+function originName(o: Origin): string | undefined {
+  switch (o.kind) {
     case "user":
-      return userName(o.sender_user);
-    case "hidden_user":
-      return o.sender_user_name;
+      return userName(o.person);
+    case "hiddenUser":
+      return o.name;
     case "chat":
-      return signed(chatName(o.sender_chat), o.author_signature);
+      return signed(chatName(o.chat), o.signature);
     case "channel":
-      return signed(chatName(o.chat), o.author_signature);
+      return signed(chatName(o.chat), o.signature);
     default:
       return undefined;
   }
 }
 
 function replyBlock(m: Message, botId: number | undefined): string | undefined {
-  if (m.external_reply) {
-    const name = originName(m.external_reply.origin);
+  if (m.externalReply) {
+    const name = originName(m.externalReply.origin);
     const head = name ? `[reply to a message from another chat: ${name}]` : "[reply to a message from another chat]";
-    const body = m.quote?.text ?? mediaMark(m.external_reply);
+    const body = m.quote?.text ?? mediaMark(m.externalReply);
     return body ? `${head}\n${quoted(body)}` : head;
   }
-  const r = m.reply_to_message;
+  const r = m.reply;
   // Every message in a topic replies to the topic's service message.
-  if (!r || r.forum_topic_created || r.message_id === m.message_thread_id) return undefined;
+  if (!r || r.isTopicCreated || r.id === m.topicId) return undefined;
   const label = authorLabel(r, m, botId);
   if (m.quote) return `[quote from ${label}]\n${quoted(m.quote.text)}`;
   // Cut by code points so an emoji is never split; the mark is not counted.
@@ -64,25 +63,25 @@ function replyBlock(m: Message, botId: number | undefined): string | undefined {
 }
 
 function authorLabel(r: Message, m: Message, botId: number | undefined): string {
-  if (r.from && r.from.id === botId) return "your message";
-  if (r.from && r.from.id === m.from?.id) return "the user's own message";
-  const name = r.from ? userName(r.from) : r.sender_chat ? chatName(r.sender_chat) : undefined;
+  if (r.sender && r.sender.id === botId) return "your message";
+  if (r.sender && r.sender.id === m.sender?.id) return "the user's own message";
+  const name = r.sender ? userName(r.sender) : r.senderChat ? chatName(r.senderChat) : undefined;
   return name ? `a message from ${name}` : "a message";
 }
 
 // The text, caption or rich text of the original.
-// Nothing is downloaded: a rich photo is named by its file_id.
+// Nothing is downloaded: a rich photo is named by its file reference.
 function originalText(r: Message): string | undefined {
-  return r.text ?? r.caption ?? (r.rich_message ? richToMarkdown(r.rich_message) : undefined);
+  return r.text ?? r.caption ?? (r.rich ? richToMarkdown(r.rich) : undefined);
 }
 
 function mediaMark(m: Media): string | undefined {
   if (m.photo) return "(photo)";
-  if (m.document) return `(document: ${m.document.file_name ?? "file"})`;
+  if (m.document) return `(document: ${m.document.name ?? "file"})`;
   if (m.voice) return "(voice message)";
-  if (m.audio) return `(audio: ${m.audio.title ?? m.audio.file_name ?? "audio"})`;
+  if (m.audio) return `(audio: ${m.audio.title ?? m.audio.name ?? "audio"})`;
   if (m.video) return "(video)";
-  if (m.video_note) return "(video note)";
+  if (m.videoNote) return "(video note)";
   if (m.sticker) return `(sticker${m.sticker.emoji ? ` ${m.sticker.emoji}` : ""})`;
   return undefined;
 }
@@ -94,13 +93,13 @@ function quoted(body: string): string {
     .join("\n");
 }
 
-function userName(u: TelegramUser): string {
-  const name = [u.first_name, u.last_name].filter(Boolean).join(" ");
+function userName(u: Person): string {
+  const name = [u.firstName, u.lastName].filter(Boolean).join(" ");
   return u.username ? `${name} (@${u.username})` : name;
 }
 
-function chatName(c: TelegramChat): string {
-  return c.title ?? ([c.first_name, c.last_name].filter(Boolean).join(" ") || (c.username ? `@${c.username}` : String(c.id)));
+function chatName(c: Chat): string {
+  return c.title ?? ([c.firstName, c.lastName].filter(Boolean).join(" ") || (c.username ? `@${c.username}` : String(c.id)));
 }
 
 function signed(name: string, signature: string | undefined): string {

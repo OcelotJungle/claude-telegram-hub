@@ -16,7 +16,7 @@ import { en } from "../src/shared/i18n/en.ts";
 import { ru } from "../src/shared/i18n/ru.ts";
 import { SessionStore } from "../src/hub/sessions.ts";
 import { saveRuns } from "../src/hub/exec-runs.ts";
-import { TelegramApi } from "../src/hub/telegram.ts";
+import { BotApi, mapUpdate } from "../src/hub/bot-api.ts";
 import { arr, field } from "../src/shared/guards.ts";
 import { PROTOCOL_VERSION } from "../src/shared/protocol.ts";
 import { askQuestions, askToolInputSchema, MAX_OPTIONS, MAX_QUESTIONS, MIN_OPTIONS, MIN_QUESTIONS } from "../src/shared/protocol-schema.ts";
@@ -138,8 +138,7 @@ async function startHub(o: StartOptions = {}): Promise<void> {
     filesDir: join(dir, "outbox-files"),
     inboxDir: join(dir, "inbox"),
     ...(o.videoTools ? { videoTools: o.videoTools } : {}),
-    ...(o.pollOffsetFile ? { pollOffsetFile: o.pollOffsetFile } : {}),
-    api: o.token === false ? undefined : new TelegramApi({ token: typeof o.token === "string" ? o.token : fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, networkRetryMs: 5, deadlineMs: 500, groupPace: NO_PACE, timers: noAttemptTimeouts }),
+    api: o.token === false ? undefined : new BotApi({ token: typeof o.token === "string" ? o.token : fake.token, base: fake.url, baseDelayMs: 1, maxAttempts: 2, networkRetryMs: 5, deadlineMs: 500, groupPace: NO_PACE, timers: noAttemptTimeouts, ...(o.pollOffsetFile ? { pollOffsetFile: o.pollOffsetFile } : {}) }),
     config: () => config,
     idleMs: o.idleMs ?? 60_000,
     pollTimeoutSec: 1,
@@ -3067,7 +3066,7 @@ describe("holding across session actions", () => {
     const old = await enabled(SID);
     fake.pushUpdate(msg("waiting batch"));
     await waitFor(() => hub.busy().includes("message batches"), WAIT_MS, "the batch opened");
-    hub["replay"](SID, [{ message: must(msg("open replay").message) }]);
+    hub["replay"](SID, [{ message: must(mapUpdate(msg("open replay")).message) }]);
     pressMode("plan");
     await modeStarted();
     await clock.advance(BATCH_QUIET_MS + READY_DELAY_MS);
@@ -3093,7 +3092,7 @@ describe("holding across session actions", () => {
       await prepared;
       return original(api, message);
     };
-    const sending = hub["queueBatch"](SID, hub["requireApi"](), [must(msg("slow attachment").message)]);
+    const sending = hub["queueBatch"](SID, hub["requireApi"](), [must(mapUpdate(msg("slow attachment")).message)]);
     await waitFor(() => reached, WAIT_MS, "the preparation started");
     pressMode("plan");
     await modeStarted();
@@ -3127,7 +3126,7 @@ describe("holding across session actions", () => {
       await prepared;
       return original(api, message);
     };
-    const sending = hub["queueBatch"](SID, hub["requireApi"](), [must(msg("slow attachment").message)]);
+    const sending = hub["queueBatch"](SID, hub["requireApi"](), [must(mapUpdate(msg("slow attachment")).message)]);
     await waitFor(() => reached, WAIT_MS, "the preparation started");
     pressMode("plan");
     await modeStarted();
@@ -3203,7 +3202,7 @@ describe("holding across session actions", () => {
     };
     let acknowledged = 0;
     hub["replay"](SID, [
-      { message: must(msg("replay attachment").message) },
+      { message: must(mapUpdate(msg("replay attachment")).message) },
       { inbound: inbound("replay result", () => void acknowledged++) },
     ]);
     await passReadyDelay(clock);
@@ -4413,7 +4412,7 @@ describe("questions", () => {
       return original(api, message);
     };
     try {
-      const message = must(topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text: "late answer", extra: { reply_to_message: { message_id: id } } }).message);
+      const message = must(mapUpdate(topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text: "late answer", extra: { reply_to_message: { message_id: id } } })).message);
       const api = hub["requireApi"]();
       const pending = hub["toPoll"](api, "a", message);
       await waitFor(() => preparing);

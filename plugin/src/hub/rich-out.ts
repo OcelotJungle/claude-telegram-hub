@@ -18,22 +18,21 @@ export const MAX_RICH_BLOCKS = 500;
 // Between the Markdown of the top-level blocks of a piece.
 const BLOCK_SEPARATOR = "\n\n";
 
-// The blocks made here. Not @gramio/types: it leaves out the plain string and
-// the array forms of RichText that the Bot API allows.
+// The blocks made here include plain strings and arrays of rich text.
 export type RichText =
   | string
   | RichText[]
   | { type: "bold" | "italic" | "strikethrough" | "code"; text: RichText }
   | { type: "url"; text: RichText; url: string };
-type ListItem = { blocks: Block[]; has_checkbox?: true; is_checked?: true; type?: "1"; value?: number };
-type Cell = { text: RichText; is_header?: true; align: "left" | "center" | "right"; valign: "middle" };
+type ListItem = { blocks: Block[]; hasCheckbox?: true; isChecked?: true; type?: "1"; value?: number };
+type Cell = { text: RichText; isHeader?: true; align: "left" | "center" | "right"; valign: "middle" };
 export type Block =
   | { type: "paragraph"; text: RichText }
   | { type: "heading"; size: number; text: RichText }
   | { type: "pre"; text: string; language?: string }
   | { type: "blockquote"; blocks: Block[] }
   | { type: "list"; items: ListItem[] }
-  | { type: "table"; cells: Cell[][]; is_bordered?: true; is_striped?: true }
+  | { type: "table"; cells: Cell[][]; isBordered?: true; isStriped?: true }
   | { type: "divider" };
 
 // Blocks as the hub's queue file keeps them.
@@ -48,28 +47,34 @@ const richTextSchema: z.ZodType<RichText> = z.lazy(() =>
 const listItemSchema: z.ZodType<ListItem> = z.lazy(() =>
   z.object({
     blocks: z.array(blockSchema),
-    has_checkbox: z.literal(true).optional(),
-    is_checked: z.literal(true).optional(),
+    hasCheckbox: z.literal(true).optional(),
+    isChecked: z.literal(true).optional(),
     type: z.literal("1").optional(),
     value: z.number().optional(),
   }),
 );
 const cellSchema: z.ZodType<Cell> = z.object({
   text: richTextSchema,
-  is_header: z.literal(true).optional(),
+  isHeader: z.literal(true).optional(),
   align: z.enum(["left", "center", "right"]),
   valign: z.literal("middle"),
 });
+// Read queue files whose blocks still use snake_case keys.
+function queueKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(queueKeys);
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()), queueKeys(item)]));
+}
 export const blockSchema: z.ZodType<Block> = z.lazy(() =>
-  z.union([
+  z.preprocess(queueKeys, z.union([
     z.object({ type: z.literal("paragraph"), text: richTextSchema }),
     z.object({ type: z.literal("heading"), size: z.number(), text: richTextSchema }),
     z.object({ type: z.literal("pre"), text: z.string(), language: z.string().optional() }),
     z.object({ type: z.literal("blockquote"), blocks: z.array(blockSchema) }),
     z.object({ type: z.literal("list"), items: z.array(listItemSchema) }),
-    z.object({ type: z.literal("table"), cells: z.array(z.array(cellSchema)), is_bordered: z.literal(true).optional(), is_striped: z.literal(true).optional() }),
+    z.object({ type: z.literal("table"), cells: z.array(z.array(cellSchema)), isBordered: z.literal(true).optional(), isStriped: z.literal(true).optional() }),
     z.object({ type: z.literal("divider") }),
-  ]),
+  ])),
 );
 
 // One rich message: its Markdown source and blocks. A single block too big
@@ -167,7 +172,7 @@ function list(t: Tokens.List): Block {
     type: "list",
     items: t.items.map((item, i): ListItem => ({
       blocks: blocks(item.tokens),
-      ...(item.task ? { has_checkbox: true, ...(item.checked ? { is_checked: true } : {}) } : {}),
+      ...(item.task ? { hasCheckbox: true, ...(item.checked ? { isChecked: true } : {}) } : {}),
       ...(t.ordered ? { type: "1", value: start + i } : {}),
     })),
   };
@@ -178,12 +183,12 @@ function table(t: Tokens.Table): Block {
     cells.map(
       (c, i): Cell => ({
         text: inline(c.tokens),
-        ...(header ? { is_header: true } : {}),
+        ...(header ? { isHeader: true } : {}),
         align: t.align[i] ?? (header ? "center" : "left"),
         valign: "middle",
       }),
     );
-  return { type: "table", cells: [row(t.header, true), ...t.rows.map(r => row(r, false))], is_bordered: true, is_striped: true };
+  return { type: "table", cells: [row(t.header, true), ...t.rows.map(r => row(r, false))], isBordered: true, isStriped: true };
 }
 
 // Links Telegram can open.

@@ -10,8 +10,7 @@ import type { OutItem, Piece } from "./outbox.ts";
 import type { Poll } from "./questions.ts";
 import type { PollEffects, PollDelivery } from "./saved-polls.ts";
 import type { SessionRecord } from "./sessions.ts";
-import type { Button, Message, TelegramApi, Update } from "./telegram.ts";
-import type { RichMessage } from "./rich.ts";
+import type { Attachment, Button, Message, RichMessage, TelegramApi, Update } from "./telegram.ts";
 import type { HubCommand } from "./router.ts";
 import type { SessionOutcome } from "./session-outcome.ts";
 import type { VideoTools } from "./video.ts";
@@ -36,7 +35,6 @@ import { albums, kindOf } from "../shared/media.ts";
 import { PROTOCOL_VERSION } from "../shared/protocol.ts";
 import { hookBody, pluginToHub, questionBody, sendFilesMessage, sendMessage, turnEndBody, turnFailedBody } from "../shared/protocol-schema.ts";
 import { loadCards, saveCards } from "./cards.ts";
-import { loadPollOffset, savePollOffset } from "./poll-offset.ts";
 import { DEFAULT_CONFIG_DIR, defaultLoginAccount, isDefaultConfigDir } from "./default-account.ts";
 import { messageKind } from "./message-kind.ts";
 import { Outbox } from "./outbox.ts";
@@ -46,7 +44,7 @@ import { infoText } from "./info-text.ts";
 import { autocompactOutcome, cleanupOutcome, compactOutcome, failureOutcome, renameOutcome, stopOutcome } from "./session-outcome.ts";
 import { autocompactArg, hubCommandOf, machineCommandOf, routeCallback, routeUpdate } from "./router.ts";
 import { accountOf, SessionStore, topicName } from "./sessions.ts";
-import { isPermanentMessageEffectError, isThreadNotFound, TelegramError } from "./telegram.ts";
+import { TelegramError } from "./telegram.ts";
 import { media, richPhotos, richToMarkdown } from "./rich.ts";
 import { withContext } from "./reply-context.ts";
 import { answerLine, CANCEL_REASON, checkedLabels, parsePollPress, pollMessage, POLL_PREFIX, questionButtons, questionText, withOutcome } from "./questions.ts";
@@ -95,8 +93,6 @@ const POLL_RETRY_BASE_MS = 1000;
 const MAX_POLL_DELAY_MS = 15_000;
 const SEND_RETRY_BASE_MS = 1000;
 const SEND_RETRY_MAX_MS = 30_000;
-// Telegram's answer to an upload over its size limit: Request Entity Too Large.
-const TOO_LARGE = 413;
 // How much of a message the hub cannot read goes into the log.
 const LOGGED_MESSAGE_CHARS = 200;
 // How much of a tool's input a permission message shows.
@@ -112,7 +108,6 @@ const CARD_EDIT_MS = 5000;
 const CARD_GAP_MS = 6000;
 // Cards remembered for editing; the oldest are forgotten past this.
 export const MAX_CARDS = 200;
-const TOO_MANY_REQUESTS = 429;
 // On a topic message from when the hub hands it to the session until it is
 // in the agent's context.
 const TAKEN_REACTION = "✍";
@@ -200,8 +195,6 @@ export type HubOptions = {
   // Where subagent cards are kept across restarts; in memory only without it.
   cardsFile?: string;
   pollsFile?: string;
-  // Where the Telegram update offset is kept across restarts; in memory only without it.
-  pollOffsetFile?: string;
   // Where a closing window leaves the text it could not hand to a hub.
   spoolDir?: string;
   spoolScanMs?: number;
@@ -278,13 +271,22 @@ function classify(e: unknown): Failure {
   if (e instanceof SetupError) return "setup";
   if (e instanceof LostFileError) return "rejected";
   if (!(e instanceof TelegramError)) return "retry";
-  if (e.code === 401 || e.code === 403 || e.code === 404) return "setup";
+  if (e.category === "unauthorized" || e.category === "forbidden" || e.category === "not-found") return "setup";
   // The upload is over Telegram's size limit: the same request never passes.
-  if (e.code === TOO_LARGE) return "rejected";
-  if (e.code === 400) {
-    return /chat not found|not enough rights|have no rights|CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|bot was kicked|upgraded to a supergroup/i.test(e.description) ? "setup" : "rejected";
+  if (e.category === "too-large") return "rejected";
+  if (e.category === "bad-request") {
+    return isSetupFailure(e) ? "setup" : "rejected";
   }
   return "retry";
+}
+
+function isSetupFailure(e: TelegramError): boolean {
+  return e.category === "bad-request" && (e.traits.includes("chat-not-found") || e.traits.includes("no-rights") || e.traits.includes("chat-migrated"));
+}
+
+function isPermanentPollEffectFailure(e: unknown): boolean {
+  return e instanceof TelegramError && (e.traits.includes("topic-not-found") || (e.category === "bad-request" &&
+    (e.traits.includes("not-modified") || e.traits.includes("message-not-found") || e.traits.includes("cannot-edit") || e.traits.includes("chat-not-found"))));
 }
 
 // The single Telegram poller on the machine. Plugins (one per Claude Code
@@ -685,7 +687,7 @@ export class Hub {
     this.registeringCommands = (async () => {
       try {
         for (let wanted = this.wantedCommands(); wanted.signature !== this.registeredCommands; wanted = this.wantedCommands()) {
-          await api.setMyCommands(wanted.commands, this.abort.signal);
+          await api.setCommands(wanted.commands, this.abort.signal);
           this.registeredCommands = wanted.signature;
         }
       } catch (error) {
@@ -978,8 +980,8 @@ ${msg.text}`);
     }
     const project = projectName(cwd);
     const topic = await api.createForumTopic(groupId, topicName(project, title, this.m()));
-    this.store.set(sessionId, { topicId: topic.message_thread_id, title, project, enabled: true, ...(cwd ? { cwd } : {}), ...(account ? { account } : {}) });
-    this.log.info(`created topic ${topic.message_thread_id} "${topic.name}" for session ${sessionId}`);
+    this.store.set(sessionId, { topicId: topic.topicId, title, project, enabled: true, ...(cwd ? { cwd } : {}), ...(account ? { account } : {}) });
+    this.log.info(`created topic ${topic.topicId} "${topic.name}" for session ${sessionId}`);
     this.pushState(sessionId);
     return { topicTitle: topicName(project, title, this.m()), created: true };
   }
@@ -1012,9 +1014,9 @@ ${msg.text}`);
     const rec = this.store.get(sessionId);
     if (!rec) throw new Error(`session ${sessionId} is not known`);
     const topic = await api.createForumTopic(groupId, topicName(rec.project, rec.title, this.m()));
-    this.store.setTopicId(sessionId, topic.message_thread_id);
-    this.log.info(`created topic ${topic.message_thread_id} "${topic.name}" for session ${sessionId}`);
-    return topic.message_thread_id;
+    this.store.setTopicId(sessionId, topic.topicId);
+    this.log.info(`created topic ${topic.topicId} "${topic.name}" for session ${sessionId}`);
+    return topic.topicId;
   }
 
   // Every attachment applies the same window default to its session; topics remain lazy until the first text.
@@ -1086,7 +1088,7 @@ ${msg.text}`);
     const behavior = m?.[2] === "allow" || m?.[2] === "deny" ? m[2] : undefined;
     const p = m?.[1] ? this.permissions.get(m[1]) : undefined;
     if (!m?.[1] || !behavior || !p) {
-      await api.answerCallbackQuery(press.id, this.m().permissionStale).catch(e => this.log.warn(`answering a button press failed: ${e}`));
+      await api.answerButtonPress(press.id, this.m().permissionStale).catch(e => this.log.warn(`answering a button press failed: ${e}`));
       await api.removeKeyboard(groupId, press.messageId).catch(e => this.log.warn(`removing the buttons failed: ${e}`));
       return;
     }
@@ -1097,7 +1099,7 @@ ${msg.text}`);
       this.send(ws, { type: "permissionReply", requestId: p.requestId, behavior });
       this.log.info(`permission ${p.requestId} of session ${p.sessionId}: ${behavior} by ${press.fromId}`);
     }
-    await api.answerCallbackQuery(press.id, outcome).catch(e => this.log.warn(`answering a button press failed: ${e}`));
+    await api.answerButtonPress(press.id, outcome).catch(e => this.log.warn(`answering a button press failed: ${e}`));
     await api.editMessageText(groupId, press.messageId, `${p.text}\n\n${outcome}`, p.entities).catch(e => this.log.warn(`editing a permission message failed: ${e}`));
   }
 
@@ -1207,7 +1209,7 @@ ${msg.text}`);
         if (effect.kind === "unpin") await api.unpinMessage(groupId, effect.messageId);
         else await api.editMessageText(groupId, effect.messageId, effect.text, effect.entities);
       } catch (e) {
-        if (!isPermanentMessageEffectError(e)) {
+        if (!isPermanentPollEffectFailure(e)) {
           this.log.warn(`${effect.kind === "unpin" ? "unpinning" : "editing"} question ${record.key} failed: ${e}`);
           continue;
         }
@@ -1391,7 +1393,7 @@ ${msg.text}`);
   // second press right after sees the new state; every press gets one answer.
   private async onPollPress(api: TelegramApi, groupId: string, press: { id: string; data: string; messageId: number; fromId: string }): Promise<void> {
     const warn = (what: string) => (e: unknown) => this.log.warn(`${what} failed: ${e}`);
-    const ack = (text?: string) => api.answerCallbackQuery(press.id, text).catch(warn("answering a button press"));
+    const ack = (text?: string) => api.answerButtonPress(press.id, text).catch(warn("answering a button press"));
     const parsed = parsePollPress(press.data);
     const known = parsed ? this.polls.get(parsed.key) : undefined;
     // Nobody is left to take the answer: the question moves to the terminal and the button is stale.
@@ -1469,10 +1471,10 @@ ${msg.text}`);
     const text = this.pollText(p, i);
     const body = outcome === undefined ? text : withOutcome(text, outcome);
     const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendMessage(groupId, thread, body.text, item.silent, body.entities, buttons));
-    p.messageIds[i] = sent.message_id;
+    p.messageIds[i] = sent.messageId;
     const record = this.pollEffectRecords.get(key);
     if (record?.pendingIndex === i && record.outcome !== undefined) {
-      record.effects.push({ kind: "edit", messageId: sent.message_id, ...withOutcome(this.pollText(p, i), record.outcome) });
+      record.effects.push({ kind: "edit", messageId: sent.messageId, ...withOutcome(this.pollText(p, i), record.outcome) });
       delete record.pendingIndex;
       delete record.outcome;
       this.schedulePollEffects(record);
@@ -1480,10 +1482,10 @@ ${msg.text}`);
     this.saveOpenPolls();
     if (!p.blocking && !p.done && p.index === i) {
       // The poll stopped blocking while its question was on the way, so the question went with the blocking text.
-      if (wasBlocking) this.showNonBlocking(p, sent.message_id);
+      if (wasBlocking) this.showNonBlocking(p, sent.messageId);
       const previous = p.messageIds.slice(0, i).findLast(id => id !== undefined);
       if (previous !== undefined) this.changePollPin(p, previous, false);
-      this.changePollPin(p, sent.message_id, true);
+      this.changePollPin(p, sent.messageId, true);
     }
     if (outcome === undefined && p.outcomes[i] !== undefined && !(p.done && record)) await this.showOutcome(p, i);
   }
@@ -1579,14 +1581,14 @@ ${msg.text}`);
       await this.opts.api.editMessageText(this.requireGroup(), card.messageId, f.text, f.entities, card.buttons);
       card.shown = shownVersion;
     } catch (e) {
-      if (e instanceof TelegramError && /message is not modified/i.test(e.description)) card.shown = shownVersion;
-      else if (e instanceof TelegramError && /message to edit not found/i.test(e.description)) {
+      if (e instanceof TelegramError && e.traits.includes("not-modified")) card.shown = shownVersion;
+      else if (e instanceof TelegramError && e.traits.includes("message-not-found")) {
         this.cards.delete(key);
         this.saveCards();
         return;
-      } else if (e instanceof TelegramError && e.code !== TOO_MANY_REQUESTS) {
+      } else if (e instanceof TelegramError && e.category !== "flood") {
         // Retrying the same version cannot help; the next one may.
-        this.log.warn(`Telegram did not take an edit of subagent card ${key}: ${e.description}`);
+        this.log.warn(`Telegram did not take an edit of subagent card ${key}: ${e.reason}`);
         card.shown = shownVersion;
       } else this.log.warn(`editing subagent card ${key} failed, retrying: ${e instanceof Error ? e.message : e}`);
     } finally {
@@ -1759,7 +1761,7 @@ ${msg.text}`);
             await api.editMessageText(groupId, messageId, item.text, item.entities);
             return;
           } catch (e) {
-            if (e instanceof TelegramError && e.code === 400 && /message is not modified/i.test(e.description)) return;
+            if (e instanceof TelegramError && e.category === "bad-request" && e.traits.includes("not-modified")) return;
             this.log.warn(`editing queued ${isProgress ? "progress" : "result"} message ${messageId} failed: ${e}`);
             if (isProgress) return;
           }
@@ -1769,12 +1771,12 @@ ${msg.text}`);
       }
       if (isProgress) return;
       const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendMessage(groupId, thread, item.text, item.silent, item.entities, item.buttons));
-      if (item.keepId) this.outbox.recordMessageId(item.id, sent.message_id);
+      if (item.keepId) this.outbox.recordMessageId(item.id, sent.messageId);
       return;
     }
     if (rich) {
       const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendRichMessage(groupId, thread, rich, item.silent));
-      if (item.keepId) this.outbox.recordMessageId(item.id, sent.message_id);
+      if (item.keepId) this.outbox.recordMessageId(item.id, sent.messageId);
       return;
     }
     const card = item.card ? this.cards.get(item.card) : undefined;
@@ -1785,7 +1787,7 @@ ${msg.text}`);
       const buttons = card.buttons;
       const replyTo = item.cardReplyTo ? this.cards.get(item.cardReplyTo)?.messageId : undefined;
       const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendMessage(groupId, thread, f.text, true, f.entities, buttons, replyTo));
-      card.messageId = sent.message_id;
+      card.messageId = sent.messageId;
       card.shown = shownVersion;
       card.lastEdit = this.timers.now();
       this.saveCards();
@@ -1803,8 +1805,8 @@ ${msg.text}`);
     if (!queued) {
       const { text } = item;
       const sent = await this.sendToTopic(api, groupId, sessionId, thread => api.sendMessage(groupId, thread, text, item.silent, item.entities, item.buttons));
-      if (item.keepId) this.outbox.recordMessageId(item.id, sent.message_id);
-      if (item.id.startsWith(LAUNCH_NOTICE)) this.launchNoticeSent(sessionId, item.id, sent.message_id, text);
+      if (item.keepId) this.outbox.recordMessageId(item.id, sent.messageId);
+      if (item.id.startsWith(LAUNCH_NOTICE)) this.launchNoticeSent(sessionId, item.id, sent.messageId, text);
       return;
     }
     const lost = queued.filter(f => !existsSync(f.path));
@@ -1837,14 +1839,14 @@ ${msg.text}`);
       this.outbox.replace(item.id, textPieces(item.text, true).map((p, i) => ({ ...p, silent: item.silent || i > 0 })));
       return;
     }
-    if (item.files?.some(f => f.kind === "photo") && e instanceof TelegramError && /PHOTO_|IMAGE_PROCESS_FAILED/i.test(e.description)) {
+    if (item.files?.some(f => f.kind === "photo") && e instanceof TelegramError && e.traits.includes("invalid-photo")) {
       this.log.warn(`Telegram rejected photos for session ${item.sessionId} (${why}); sending them as documents`);
       const files = item.files.map(f => (f.kind === "photo" ? { ...f, kind: "document" as const } : f));
       const caption = { text: item.text, entities: item.entities ?? [] };
       this.outbox.replace(item.id, albums(files).map((g, i) => filesPiece(g, i === 0 ? caption : undefined, !item.silent && i === 0)));
       return;
     }
-    if (item.files && item.files.length > 1 && e instanceof TelegramError && e.code === TOO_LARGE) {
+    if (item.files && item.files.length > 1 && e instanceof TelegramError && e.category === "too-large") {
       this.log.warn(`Telegram rejected an album for session ${item.sessionId} as too large (${why}); sending its files one by one`);
       const caption = { text: item.text, entities: item.entities ?? [] };
       this.outbox.replace(item.id, item.files.map((f, i) => filesPiece([f], i === 0 ? caption : undefined, !item.silent && i === 0)));
@@ -1855,7 +1857,7 @@ ${msg.text}`);
       this.outbox.dropEntities(item.id);
       return;
     }
-    this.reject(item, e instanceof TelegramError ? e.description : why);
+    this.reject(item, e instanceof TelegramError ? e.reason : why);
   }
 
   // Explicit beats silent: the topic learns that a message is missing, the
@@ -1934,7 +1936,7 @@ ${msg.text}`);
     try {
       return await send(threadId);
     } catch (e) {
-      if (!isThreadNotFound(e)) throw e;
+      if (!(e instanceof TelegramError && e.traits.includes("topic-not-found"))) throw e;
       // The topic was deleted by hand: give the session a new one.
       this.endSessionPolls(sessionId, "its Telegram topic was deleted");
       const newId = await this.createTopic(api, groupId, sessionId);
@@ -1950,7 +1952,6 @@ ${msg.text}`);
   // A failed connect inside the long poll would otherwise hang for the whole
   // poll timeout.
   private async pollLoop(api: TelegramApi): Promise<void> {
-    let offset = 0;
     let online = false;
     let wasOnline = false;
     let failures = 0;
@@ -1962,8 +1963,6 @@ ${msg.text}`);
           if (!wasOnline) {
             this.botUsername = me.username;
             this.botId = me.id;
-            // Updates before it were handled by an earlier hub; Telegram would send them again.
-            if (this.opts.pollOffsetFile) offset = loadPollOffset(this.opts.pollOffsetFile, me.id);
             this.spawn(this.registerCommands(api));
           }
           online = wasOnline = true;
@@ -1972,8 +1971,8 @@ ${msg.text}`);
           failures = 0;
         } catch (e) {
           if (!this.running) return;
-          if (e instanceof TelegramError && e.code === 401) {
-            this.log.error("bot token rejected by Telegram (401 Unauthorized) — fix TELEGRAM_BOT_TOKEN in .env and restart the hub; not polling");
+          if (e instanceof TelegramError && e.category === "unauthorized") {
+            this.log.error("bot token rejected by Telegram — fix TELEGRAM_BOT_TOKEN in .env and restart the hub; not polling");
             return;
           }
           this.log.warn(`Telegram unreachable (${e}); still trying`);
@@ -1981,9 +1980,11 @@ ${msg.text}`);
           continue;
         }
       }
-      let updates: Update[];
       try {
-        updates = await api.getUpdates(offset, this.opts.pollTimeoutSec ?? POLL_TIMEOUT_SEC, this.abort.signal);
+        await api.receive(this.opts.pollTimeoutSec ?? POLL_TIMEOUT_SEC, async u => {
+          try { await this.handleUpdate(api, u); }
+          catch (error) { this.log.error(`update ${u.id} failed: ${error}`); }
+        }, this.abort.signal);
         this.botReady = true;
         if (failures) this.log.info("Telegram polling works again");
         failures = 0;
@@ -1991,39 +1992,18 @@ ${msg.text}`);
         if (!this.running) return;
         this.botReady = false;
         if (!(e instanceof TelegramError)) {
-          this.log.warn(`getUpdates lost the connection (${e}); reconnecting`);
+          this.log.warn(`receiving updates lost the connection (${e}); reconnecting`);
           online = false;
           this.botReady = false;
           continue;
         }
         failures++;
         const delay = Math.min((this.opts.pollRetryBaseMs ?? POLL_RETRY_BASE_MS) * failures, MAX_POLL_DELAY_MS);
-        const conflict = e.code === 409;
-        this.log.warn(`${conflict ? "getUpdates 409 Conflict — another poller uses this bot token" : `getUpdates failed: ${e}`}; retry in ${delay}ms`);
+        const conflict = e.category === "conflict";
+        this.log.warn(`${conflict ? "another poller uses this bot token" : `receiving updates failed: ${e}`}; retry in ${delay}ms`);
         await this.timers.sleep(delay);
         continue;
       }
-      for (const u of updates) {
-        // A stopping hub takes no more; the next one gets them again.
-        if (!this.running) return;
-        offset = Math.max(offset, u.update_id + 1);
-        try {
-          await this.handleUpdate(api, u);
-        } catch (e) {
-          this.log.error(`update ${u.update_id} failed: ${e}`);
-        }
-        this.savePollOffset(offset);
-      }
-    }
-  }
-
-  // Once an update is handled, which is also when the next getUpdates confirms it to Telegram.
-  private savePollOffset(offset: number): void {
-    if (!this.opts.pollOffsetFile || this.botId === undefined) return;
-    try {
-      savePollOffset(this.opts.pollOffsetFile, this.botId, offset);
-    } catch (e) {
-      this.log.warn(`saving the update offset failed: ${e}`);
     }
   }
 
@@ -2038,7 +2018,7 @@ ${msg.text}`);
     const press = routeCallback(u, cfg);
     if (press?.action === "ignore") {
       this.log.info(`ignored ${press.reason}`);
-      if (press.id) await api.answerCallbackQuery(press.id).catch(e => this.log.warn(`answering a button press failed: ${e}`));
+      if (press.id) await api.answerButtonPress(press.id).catch(e => this.log.warn(`answering a button press failed: ${e}`));
       return;
     }
     if (press?.data.startsWith("x:")) return this.onExecPress(api, press);
@@ -2050,7 +2030,7 @@ ${msg.text}`);
     const m = u.message;
     if (m) this.deliveryOrder(m);
     if (route.action === "ignore") {
-      if (m) this.log.info(`ignored update from chat ${m.chat.id} (${m.chat.type}${m.chat.title ? ` "${m.chat.title}"` : ""}), sender ${m.from?.id}: ${route.reason}`);
+      if (m) this.log.info(`ignored update from chat ${m.chat.id} (${m.chat.type}${m.chat.title ? ` "${m.chat.title}"` : ""}), sender ${m.sender?.id}: ${route.reason}`);
       return;
     }
     if (!m) return;
@@ -2059,11 +2039,11 @@ ${msg.text}`);
       if (command) this.runMachineCommand(command, m, { chatId: String(m.chat.id), topicId: route.topicId });
       return;
     }
-    // Whether Telegram sent a reply's quote shows only in the raw update.
-    const r = m.reply_to_message;
-    if (r && !r.forum_topic_created && r.message_id !== m.message_thread_id) {
-      const quote = m.quote ? `quote of ${Array.from(m.quote.text).length} chars${m.quote.is_manual ? "" : ", not manual"}` : "no quote";
-      this.log.info(`message ${m.message_id} replies to ${r.message_id}: ${quote}; fields ${Object.keys(m).join(", ")}`);
+    // Log the reply and quote supplied with the message.
+    const r = m.reply;
+    if (r && !r.isTopicCreated && r.id !== m.topicId) {
+      const quote = m.quote ? `quote of ${Array.from(m.quote.text).length} chars${m.quote.isManual ? "" : ", not manual"}` : "no quote";
+      this.log.info(`message ${m.id} replies to ${r.id}: ${quote}; fields ${m.serviceFields.join(", ")}`);
     }
     const hubCmd = m.text !== undefined ? hubCommandOf(m.text, this.botUsername) : undefined;
     if (hubCmd) {
@@ -2086,8 +2066,8 @@ ${msg.text}`);
     const open = [...this.polls.values()].filter(p => p.sessionId === sessionId);
     const role = pollRole(m, this.botUsername);
     const blocking = open.find(p => p.blocking);
-    const replyId = m.reply_to_message?.message_id;
-    const album = m.media_group_id ? open.find(p => this.answerGroups.get(p.key)?.messages.some(part => part.media_group_id === m.media_group_id)) : undefined;
+    const replyId = m.reply?.id;
+    const album = m.albumId ? open.find(p => this.answerGroups.get(p.key)?.messages.some(part => part.albumId === m.albumId)) : undefined;
     const p = role === "cancel" ? blocking : open.find(p => p.armed) ?? open.find(p => !p.blocking && replyId !== undefined && p.messageIds[p.index] === replyId) ?? album ?? blocking;
     if (!p) return m;
     if (role === "pass") return m;
@@ -2100,8 +2080,8 @@ ${msg.text}`);
     }
     const index = p.index;
     const shownAs = p.messageIds[index];
-    if (shownAs === undefined || m.message_id <= shownAs || p.done) return m;
-    const text = m.text ?? m.caption ?? (m.rich_message ? await this.richContent(api, m.rich_message) : undefined);
+    if (shownAs === undefined || m.id <= shownAs || p.done) return m;
+    const text = m.text ?? m.caption ?? (m.rich ? await this.richContent(api, m.rich) : undefined);
     const part = [text, await this.fileMark(api, m)].filter(s => s !== undefined && s !== "").join(" ");
     if (!part) return m;
     if (p.done || p.index !== index) return m;
@@ -2138,12 +2118,12 @@ ${msg.text}`);
       for (const m of g.messages) await this.deliver(g.api, p.sessionId, m);
       return;
     }
-    this.log.info(`question poll ${key}: answered by message(s) ${g.messages.map(m => m.message_id).join(", ")}`);
+    this.log.info(`question poll ${key}: answered by message(s) ${g.messages.map(m => m.id).join(", ")}`);
     // Like an inbound message, an answer shows ✍ while the agent does not have it.
     if (!p.blocking || this.connOf(p.sessionId)?.data.reportsSeen) {
       for (const m of g.messages) {
-        this.reactLater(m.message_id);
-        p.taken.push(m.message_id);
+        this.reactLater(m.id);
+        p.taken.push(m.id);
       }
     }
     await this.answerPoll(p, g.parts.join("\n\n"));
@@ -2205,7 +2185,7 @@ ${msg.text}`);
     const prev = this.batchSends.get(sessionId) ?? Promise.resolve();
     const next = prev
       .then(() => entry.captured ? undefined : this.sendBatch(api, sessionId, messages, entry))
-      .catch(e => this.log.error(`delivering messages ${messages.map(m => m.message_id).join(", ")} to session ${sessionId} failed: ${e}`));
+      .catch(e => this.log.error(`delivering messages ${messages.map(m => m.id).join(", ")} to session ${sessionId} failed: ${e}`));
     this.batchSends.set(sessionId, next);
     void next.then(() => {
       items.delete(entry);
@@ -2225,11 +2205,11 @@ ${msg.text}`);
     const [first, ...rest] = messages;
     if (!first) return;
     const ws = this.connOf(sessionId);
-    const ids = messages.map(m => m.message_id);
+    const ids = messages.map(m => m.id);
     // The window closed while the batch waited: the messages go the way of
     // ones for an inactive session, so none is lost.
     if (!ws) {
-      const what = rest.length ? `messages ${ids.join(", ")}` : `message ${first.message_id}`;
+      const what = rest.length ? `messages ${ids.join(", ")}` : `message ${first.id}`;
       // A hub that stops starts no window: nobody would hand it the messages.
       if (!this.running) return this.log.warn(`session ${sessionId} has no window and the hub is stopping: ${what} not delivered`);
       this.log.info(`session ${sessionId} has no window for ${what}`);
@@ -2245,10 +2225,10 @@ ${msg.text}`);
       const { content, meta } = await this.inboundOf(api, head);
       if (entry.captured) return;
       if (this.rerouteBatch(sessionId, ws, messages)) return;
-      if (ws.data.reportsSeen) this.reactLater(first.message_id);
+      if (ws.data.reportsSeen) this.reactLater(first.id);
       this.send(ws, { type: "inbound", content, meta, ...flag });
       for (const message of messages) this.deliveredItems.add(message);
-      this.log.info(`message ${first.message_id} in topic ${first.message_thread_id} → session ${sessionId}: ${shapeOf(first, content)}`);
+      this.log.info(`message ${first.id} in topic ${first.topicId} → session ${sessionId}: ${shapeOf(first, content)}`);
       return;
     }
     const parts: string[] = [];
@@ -2259,38 +2239,38 @@ ${msg.text}`);
     if (this.rerouteBatch(sessionId, ws, messages)) return;
     if (ws.data.reportsSeen) {
       for (const id of ids) this.reactLater(id);
-      this.batchIds.set(first.message_id, rest.map(m => m.message_id));
+      this.batchIds.set(first.id, rest.map(m => m.id));
       const oldest = this.batchIds.keys().next();
       if (this.batchIds.size > MAX_BATCH_IDS && !oldest.done) this.batchIds.delete(oldest.value);
     }
     this.send(ws, { type: "inbound", content, meta: baseMeta(first), ...flag });
     for (const message of messages) this.deliveredItems.add(message);
-    this.log.info(`messages ${ids.join(", ")} in topic ${first.message_thread_id} → session ${sessionId}: ${messages.map(kindOfMessage).join(", ")}, ${content.length} chars`);
+    this.log.info(`messages ${ids.join(", ")} in topic ${first.topicId} → session ${sessionId}: ${messages.map(kindOfMessage).join(", ")}, ${content.length} chars`);
   }
 
   // A message of a batch: its own text first, then its files named.
   private async itemContent(api: TelegramApi, m: Message): Promise<string> {
-    const text = m.text ?? m.caption ?? (m.rich_message ? await this.richContent(api, m.rich_message) : undefined);
+    const text = m.text ?? m.caption ?? (m.rich ? await this.richContent(api, m.rich) : undefined);
     const mark = await this.fileMark(api, m);
     return withContext(m, [text, mark].filter(s => s !== undefined && s !== "").join(" "), this.botId);
   }
 
   private async fileMark(api: TelegramApi, m: Message): Promise<string | undefined> {
-    const best = m.photo?.at(-1);
+    const best = m.photo;
     if (best) {
       try {
-        return `(photo: ${await api.downloadFile(best.file_id, this.opts.inboxDir)})`;
+        return `(photo: ${await api.downloadFile(best.reference, this.opts.inboxDir)})`;
       } catch (e) {
         this.log.warn(`photo download failed: ${e}`);
-        return media("photo", undefined, best.file_id);
+        return media("photo", undefined, best.reference);
       }
     }
-    if (m.document) return media("document", safeName(m.document.file_name), m.document.file_id);
-    if (m.voice) return media("voice", undefined, m.voice.file_id);
-    if (m.audio) return media("audio", safeName(m.audio.title) ?? safeName(m.audio.file_name), m.audio.file_id);
-    if (m.video) return media("video", safeName(m.video.file_name), m.video.file_id);
-    if (m.video_note) return media("video note", undefined, m.video_note.file_id);
-    if (m.sticker) return media("sticker", m.sticker.emoji, m.sticker.file_id);
+    if (m.document) return media("document", safeName(m.document.name), m.document.reference);
+    if (m.voice) return media("voice", undefined, m.voice.reference);
+    if (m.audio) return media("audio", safeName(m.audio.title) ?? safeName(m.audio.name), m.audio.reference);
+    if (m.video) return media("video", safeName(m.video.name), m.video.reference);
+    if (m.videoNote) return media("video note", undefined, m.videoNote.reference);
+    if (m.sticker) return media("sticker", m.sticker.emoji, m.sticker.reference);
     return undefined;
   }
 
@@ -2749,7 +2729,7 @@ ${msg.text}`);
           // The command is taken: a stop or a cleanup it starts must not hold it again.
           this.deliveredItems.add(m);
           if (this.connOf(sessionId)) this.onHubCommand(sessionId, hubCmd, m);
-          else this.log.warn(`session ${sessionId} has no window, message ${m.message_id} not delivered`);
+          else this.log.warn(`session ${sessionId} has no window, message ${m.id} not delivered`);
           continue;
         }
         if (isInterrupt(m)) {
@@ -2758,7 +2738,7 @@ ${msg.text}`);
         }
         run.push(m);
       } catch (e) {
-        this.log.error(`delivering held ${"message" in h ? `message ${h.message.message_id}` : "command result"} to session ${sessionId} failed: ${e}`);
+        this.log.error(`delivering held ${"message" in h ? `message ${h.message.id}` : "command result"} to session ${sessionId} failed: ${e}`);
       }
     }
     try {
@@ -2936,7 +2916,7 @@ ${msg.text}`);
         if (!this.running) return;
         for (const [key, confirmation] of this.disableConfirmations) {
           if (!confirmation.recovery || !this.machineOutbox.delivered(confirmation.recovery)) continue;
-          this.launchRig(["feature", "telegram", "disable"], confirmation.message, confirmation.destination);
+          this.launchRig(["feature", "telegram", "disable"], { id: confirmation.message.message_id }, confirmation.destination);
           this.disableConfirmations.delete(key);
           this.machineOutbox.deleteConfirmation(key);
         }
@@ -2951,7 +2931,7 @@ ${msg.text}`);
   }
 
   private async onMachineCommand(command: MachineCommand, message: Message, destination: MachineDestination): Promise<void> {
-    const id = `machine-${destination.chatId}-${message.message_id}`;
+    const id = `machine-${destination.chatId}-${message.id}`;
     const answer = (text: string, error = false) => this.machineOutbox.post(id, destination, text, !error);
     const action = rigAction(command, this.m());
     if (!action.ok) answer(action.error, true);
@@ -2971,9 +2951,9 @@ ${msg.text}`);
     else if (!this.rig.invocation(action.value.args).ok) answer(this.rigInvocationError(action.value.args), true);
     else if (action.value.confirm) {
       // Duplicate updates do not create another active button for the same command.
-      if (![...this.disableConfirmations.values()].some(item => item.message.message_id === message.message_id && item.destination.chatId === destination.chatId)) {
+      if (![...this.disableConfirmations.values()].some(item => item.message.message_id === message.id && item.destination.chatId === destination.chatId)) {
         const key = randomUUID();
-        const confirmation = { message: { message_id: message.message_id }, destination, sentAt: message.date * MS_PER_SECOND };
+        const confirmation = { message: { message_id: message.id }, destination, sentAt: message.date * MS_PER_SECOND };
         this.disableConfirmations.set(key, confirmation);
         this.machineOutbox.saveConfirmation(key, confirmation);
         this.queueRigConfirmation(key, confirmation);
@@ -2988,15 +2968,15 @@ ${msg.text}`);
   }
 
   // `sentAt` (ms) is set for a command run straight from the user's message; a confirmed one was age-checked at the press.
-  private launchRig(args: string[], message: Pick<Message, "message_id">, destination: MachineDestination, sentAt?: number): void {
-    const id = `machine-${destination.chatId}-${message.message_id}`;
+  private launchRig(args: string[], message: Pick<Message, "id">, destination: MachineDestination, sentAt?: number): void {
+    const id = `machine-${destination.chatId}-${message.id}`;
     if (this.machineOutbox.handled(id)) return;
     const invocation = this.rig.invocation(args);
     if (!invocation.ok || !this.execs) {
-      this.machineOutbox.post(`rig-error-${destination.chatId}-${message.message_id}`, destination, invocation.ok ? this.m().execNotSet : literal(rigErrorText(invocation.error, this.m())), false);
+      this.machineOutbox.post(`rig-error-${destination.chatId}-${message.id}`, destination, invocation.ok ? this.m().execNotSet : literal(rigErrorText(invocation.error, this.m())), false);
       return;
     }
-    this.execs.machine(args, `rig ${args.join(" ")}`, destination, message.message_id, sentAt);
+    this.execs.machine(args, `rig ${args.join(" ")}`, destination, message.id, sentAt);
     this.machineOutbox.markHandled(id);
   }
 
@@ -3010,7 +2990,7 @@ ${msg.text}`);
     const key = press.data.slice("rig-disable:".length);
     const confirmation = this.disableConfirmations.get(key);
     if (!confirmation || confirmation.recovery) {
-      await api.answerCallbackQuery(press.id, this.m().rigConfirmHandled);
+      await api.answerButtonPress(press.id, this.m().rigConfirmHandled);
       return;
     }
     // Same age limit as /bash: an old button must not switch Telegram off. A confirmation without a time is from an older hub.
@@ -3018,18 +2998,18 @@ ${msg.text}`);
     if (confirmation.sentAt === undefined || now() - confirmation.sentAt > (this.opts.execMaxAgeMs ?? EXEC_MAX_AGE_MS)) {
       this.disableConfirmations.delete(key);
       this.machineOutbox.deleteConfirmation(key);
-      await api.answerCallbackQuery(press.id, this.m().rigConfirmOutdated).catch(error => this.log.warn(`rig confirmation: ${String(error)}`));
+      await api.answerButtonPress(press.id, this.m().rigConfirmOutdated).catch(error => this.log.warn(`rig confirmation: ${String(error)}`));
       return;
     }
     const recovery = `rig-recovery-${key}`;
     confirmation.recovery = recovery;
     this.machineOutbox.saveConfirmation(key, confirmation);
     this.queueRigConfirmation(key, confirmation);
-    await api.answerCallbackQuery(press.id, this.m().rigConfirmed).catch(error => this.log.warn(`rig confirmation: ${String(error)}`));
+    await api.answerButtonPress(press.id, this.m().rigConfirmed).catch(error => this.log.warn(`rig confirmation: ${String(error)}`));
     await this.machineOutbox.flush(api);
     // Starting rig is deferred until the recovery message is accepted by Telegram.
     if (this.machineOutbox.delivered(recovery)) {
-      this.launchRig(["feature", "telegram", "disable"], confirmation.message, confirmation.destination);
+      this.launchRig(["feature", "telegram", "disable"], { id: confirmation.message.message_id }, confirmation.destination);
       this.disableConfirmations.delete(key);
       this.machineOutbox.deleteConfirmation(key);
     }
@@ -3050,8 +3030,8 @@ ${msg.text}`);
     const rec = this.store.get(sessionId);
     const cwd = rec?.cwd ?? (this.opts.projectsDir ? sessionCwd(sessionId, this.opts.projectsDir) : undefined);
     if (!cwd) return this.notice(sessionId, this.m().execNoCwd, "warning");
-    this.log.info(`/${name} for session ${sessionId}, message ${m.message_id}`);
-    this.execs.command(sessionId, name, text, cwd, { chatId: String(m.chat.id), messageId: m.message_id, date: m.date });
+    this.log.info(`/${name} for session ${sessionId}, message ${m.id}`);
+    this.execs.command(sessionId, name, text, cwd, { chatId: String(m.chat.id), messageId: m.id, date: m.date });
   }
 
   private async onExecPress(api: TelegramApi, press: { id: string; data: string; fromId: string }): Promise<void> {
@@ -3062,7 +3042,7 @@ ${msg.text}`);
     this.spawn(pressed);
     const answer = await pressed;
     if (m?.[1] && action) this.log.info(`exec ${m[1]}: ${action} pressed by ${press.fromId}: ${answer}`);
-    await api.answerCallbackQuery(press.id, answer).catch(e => this.log.warn(`answering a button press failed: ${e}`));
+    await api.answerButtonPress(press.id, answer).catch(e => this.log.warn(`answering a button press failed: ${e}`));
   }
 
   private async onModePress(api: TelegramApi, press: { id: string; data: string; messageId: number; fromId: string }): Promise<void> {
@@ -3072,13 +3052,13 @@ ${msg.text}`);
     const cfg = this.opts.config();
     if (!sessionId || !mode || !this.store.get(sessionId)) {
       this.log.info(`malformed or stale mode button pressed by ${press.fromId}`);
-      await api.answerCallbackQuery(press.id).catch(e => this.log.warn(`answering a mode button failed: ${e}`));
+      await api.answerButtonPress(press.id).catch(e => this.log.warn(`answering a mode button failed: ${e}`));
       return;
     }
     const wasStarting = this.isStarting(sessionId);
     this.onModeCommand(sessionId, mode);
     if (!wasStarting && this.isStarting(sessionId) && cfg.groupId) this.spawn(api.removeKeyboard(cfg.groupId, press.messageId).catch(e => this.log.warn(`removing mode buttons failed: ${e}`)));
-    await api.answerCallbackQuery(press.id).catch(e => this.log.warn(`answering a mode button failed: ${e}`));
+    await api.answerButtonPress(press.id).catch(e => this.log.warn(`answering a mode button failed: ${e}`));
   }
 
   // A command's result reaches the agent as a topic message would: at once
@@ -3257,7 +3237,7 @@ ${msg.text}`);
   }
 
   // Photos inside are downloaded like a photo message; a photo that fails keeps
-  // its file_id in the text, as other files do.
+  // its reference in the text, as other files do.
   private async richContent(api: TelegramApi, rich: RichMessage): Promise<string> {
     const paths = new Map<string, string>();
     for (const id of richPhotos(rich)) {
@@ -3273,40 +3253,40 @@ ${msg.text}`);
   // Same meta shape as the official telegram plugin.
   private async inboundOf(api: TelegramApi, m: Message): Promise<{ content: string; meta: ChannelMeta }> {
     const meta = baseMeta(m);
-    const attach = (kind: string, f: { file_id: string; file_size?: number; mime_type?: string }, name?: string) => {
+    const attach = (kind: string, f: Attachment, name?: string) => {
       meta.attachment_kind = kind;
-      meta.attachment_file_id = f.file_id;
-      if (f.file_size != null) meta.attachment_size = String(f.file_size);
-      if (f.mime_type) meta.attachment_mime = f.mime_type;
+      meta.attachment_file_id = f.reference;
+      if (f.size != null) meta.attachment_size = String(f.size);
+      if (f.mimeType) meta.attachment_mime = f.mimeType;
       if (name) meta.attachment_name = name;
     };
-    let content = m.text ?? m.caption ?? (m.rich_message ? await this.richContent(api, m.rich_message) : undefined);
-    const best = m.photo?.at(-1);
+    let content = m.text ?? m.caption ?? (m.rich ? await this.richContent(api, m.rich) : undefined);
+    const best = m.photo;
     if (best) {
       content ??= "(photo)";
       try {
-        meta.image_path = await api.downloadFile(best.file_id, this.opts.inboxDir);
+        meta.image_path = await api.downloadFile(best.reference, this.opts.inboxDir);
       } catch (e) {
         this.log.warn(`photo download failed: ${e}`);
         attach("photo", best);
       }
     } else if (m.document) {
-      const name = safeName(m.document.file_name);
+      const name = safeName(m.document.name);
       content ??= `(document: ${name ?? "file"})`;
       attach("document", m.document, name);
     } else if (m.voice) {
       content ??= "(voice message)";
       attach("voice", m.voice);
     } else if (m.audio) {
-      const name = safeName(m.audio.file_name);
+      const name = safeName(m.audio.name);
       content ??= `(audio: ${safeName(m.audio.title) ?? name ?? "audio"})`;
       attach("audio", m.audio, name);
     } else if (m.video) {
       content ??= "(video)";
-      attach("video", m.video, safeName(m.video.file_name));
-    } else if (m.video_note) {
+      attach("video", m.video, safeName(m.video.name));
+    } else if (m.videoNote) {
       content ??= "(video note)";
-      attach("video_note", m.video_note);
+      attach("video_note", m.videoNote);
     } else if (m.sticker) {
       content ??= `(sticker${m.sticker.emoji ? ` ${m.sticker.emoji}` : ""})`;
       attach("sticker", m.sticker);
@@ -3379,18 +3359,26 @@ function filesPiece(files: OutFile[], caption: Formatted | undefined, loud: bool
 // What a delivered message was, for the log: its kind, length and formatting,
 // never its text.
 function shapeOf(m: Message, content: string): string {
-  const types = [...new Set((m.entities ?? m.caption_entities ?? []).map(e => e.type))];
+  const types = [...new Set((m.entities ?? m.captionEntities ?? []).map(e => e.type))];
   return `${kindOfMessage(m)}, ${content.length} chars${types.length ? `, entities ${types.join(", ")}` : ""}`;
 }
 
 function kindOfMessage(m: Message): string {
-  return (["rich_message", "photo", "document", "voice", "audio", "video", "video_note", "sticker"] as const).find(k => m[k]) ?? "text";
+  if (m.rich) return "rich_message";
+  if (m.photo) return "photo";
+  if (m.document) return "document";
+  if (m.voice) return "voice";
+  if (m.audio) return "audio";
+  if (m.video) return "video";
+  if (m.videoNote) return "video_note";
+  if (m.sticker) return "sticker";
+  return "text";
 }
 
 // A message that interrupts the agent: its own text starts with "!". A
 // forward carries someone else's text, so it never does.
 function isInterrupt(m: Message): boolean {
-  return !m.forward_origin && (m.text ?? m.caption ?? "").trimStart().startsWith(INTERRUPT_PREFIX);
+  return !m.forward && (m.text ?? m.caption ?? "").trimStart().startsWith(INTERRUPT_PREFIX);
 }
 
 // What a topic message does to an open poll: a command works as usual and
@@ -3411,9 +3399,9 @@ function withoutInterrupt(m: Message): Message {
 function baseMeta(m: Message): ChannelMeta {
   return {
     chat_id: String(m.chat.id),
-    message_id: String(m.message_id),
-    user: m.from?.username ?? String(m.from?.id),
-    user_id: String(m.from?.id),
+    message_id: String(m.id),
+    user: m.sender?.username ?? String(m.sender?.id),
+    user_id: String(m.sender?.id),
     ts: new Date(m.date * MS_PER_SECOND).toISOString(),
   };
 }

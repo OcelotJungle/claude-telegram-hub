@@ -51,7 +51,7 @@ test("without cswap /run uses plain launch and /run 2 explains missing accounts"
   });
   hub["store"].set("session", { title: "Test", project: "test", enabled: true, cwd: dir });
   hub["notice"] = (_sid, text) => { notices.push(text); };
-  const message: Message = { message_id: MESSAGE, date: 0, chat: { id: CHAT, type: "supergroup", title: "Test" }, from: { id: USER, is_bot: false, first_name: "Tester" } };
+  const message: Message = { id: MESSAGE, date: 0, chat: { id: CHAT, type: "supergroup", title: "Test" }, sender: { id: USER, isBot: false, firstName: "Tester" }, serviceFields: [] };
   hub["onHubCommand"]("session", { name: "run", args: "2" }, message);
   expect(notices).toEqual([en.noAccounts]);
 });
@@ -67,7 +67,7 @@ test("Linux shell commands are not refused by the hub: without an exec manager t
     config: () => ({ allowFrom: [], turnEndChime: "" }), log: memLogger(), onExit() {},
   });
   hub["notice"] = (_sid, text) => { notices.push(text); };
-  const message: Message = { message_id: MESSAGE, date: 0, chat: { id: CHAT, type: "supergroup", title: "Test" } };
+  const message: Message = { id: MESSAGE, date: 0, chat: { id: CHAT, type: "supergroup", title: "Test" }, serviceFields: [] };
   hub["onExecCommand"]("session", "pwsh", "echo hello", message);
   hub["onExecCommand"]("session", "cmd", "echo hello", message);
   expect(notices).toEqual([en.execNotSet, en.execNotSet]);

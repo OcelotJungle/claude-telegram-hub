@@ -7,9 +7,6 @@ import { chunk } from "../shared/chunk.ts";
 import { toTelegram } from "../shared/markdown.ts";
 import { TelegramError } from "./telegram.ts";
 
-const BAD_REQUEST = 400;
-const FORBIDDEN = 403;
-const NOT_FOUND = 404;
 // Ids of finished work are kept to recognise a repeated post; a repeat only comes soon after the first, so a long tail is not needed.
 const REMEMBERED_IDS = 1000;
 const destinationSchema = z.object({ chatId: z.string(), topicId: z.number().optional() });
@@ -31,12 +28,12 @@ export function confirmationPromptId(confirmation: Pick<RigConfirmation, "destin
 }
 
 function notModified(error: unknown): boolean {
-  return error instanceof TelegramError && error.code === BAD_REQUEST && /message is not modified/i.test(error.description);
+  return error instanceof TelegramError && error.traits.includes("not-modified") && error.category === "bad-request";
 }
 
 // Telegram refused the request itself (bad request, forbidden, not found); a network failure, a flood wait or a server error may pass.
 function permanent(error: unknown): boolean {
-  return error instanceof TelegramError && (error.code === BAD_REQUEST || error.code === FORBIDDEN || error.code === NOT_FOUND);
+  return error instanceof TelegramError && (error.category === "bad-request" || error.category === "forbidden" || error.category === "not-found");
 }
 
 // General has no session. Keep its sends and rig cards durable independently.
@@ -125,12 +122,12 @@ export class MachineOutbox {
             this.warn(`machine card ${item.id} cannot be edited, sent again: ${String(error)}`);
             delete this.data.messages[item.id];
             const result = await api.sendMessage(chatId, topicId, piece.text, item.silent, piece.entities, last);
-            this.data.messages[item.id] = result.message_id;
+            this.data.messages[item.id] = result.messageId;
           }
         }
       } else {
         const result = await api.sendMessage(chatId, topicId, piece.text, item.silent, piece.entities, last);
-        if (item.card && index === 0) this.data.messages[item.id] = result.message_id;
+        if (item.card && index === 0) this.data.messages[item.id] = result.messageId;
       }
       // An item replaced while it was being sent is left; its replacement starts from the beginning.
       if (this.data.items[0] !== item) return false;
