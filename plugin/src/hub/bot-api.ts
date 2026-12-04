@@ -1,16 +1,15 @@
-import type { TelegramUpdate } from "@gramio/types";
 import type { Logger } from "../shared/log.ts";
 import type { Entity } from "../shared/markdown.ts";
 import type { OutFile } from "../shared/media.ts";
 import type { Priority } from "./pace.ts";
-import type { Block, RichText } from "./rich-out.ts";
 import type { Timers } from "../shared/timers.ts";
-import type { Attachment, Button, ButtonPress, Chat, ErrorCategory, ErrorTrait, Message, Origin, Person, RichBlock, RichButton, RichFile, RichMessage, RichText as InboundRichText, TelegramApi, Update } from "./telegram.ts";
+import type { Attachment, Block, Button, ButtonPress, Chat, ErrorCategory, ErrorTrait, Message, Origin, OutboundRichText, Person, RichBlock, RichButton, RichFile, RichMessage, RichText as InboundRichText, TelegramApi, Update } from "./telegram.ts";
 
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { z } from "zod";
 import { API_BASE } from "../shared/config.ts";
+import { camel } from "../shared/case.ts";
 import { field } from "../shared/guards.ts";
 import { nullLogger } from "../shared/log.ts";
 import { Pace } from "./pace.ts";
@@ -59,16 +58,13 @@ const meSchema = z.object({ id: z.number(), username: z.string().optional() });
 const sentSchema = z.object({ message_id: z.number() });
 const topicSchema = z.object({ message_thread_id: z.number(), name: z.string() });
 const fileSchema = z.object({ file_path: z.string().optional(), file_unique_id: z.string().optional() });
-// An update keeps every field Telegram sent, typed by the Bot API
-// documentation; what routing relies on is checked.
-export type WireUpdate = TelegramUpdate;
+// Keep unrecognized update fields for independent parsing.
+export type WireUpdate = { update_id: number } & Record<string, unknown>;
 export const updateSchema = z.custom<WireUpdate>(isUpdate);
 const updatesSchema = z.array(updateSchema);
 
-function isUpdate(v: unknown): v is TelegramUpdate {
-  if (typeof field(v, "update_id") !== "number") return false;
-  const m = field(v, "message");
-  return m === undefined || (typeof field(m, "message_id") === "number" && typeof field(field(m, "chat"), "id") === "number");
+function isUpdate(v: unknown): v is WireUpdate {
+  return typeof v === "object" && v !== null && !Array.isArray(v) && typeof field(v, "update_id") === "number";
 }
 
 function errorCategory(code: number): ErrorCategory {
@@ -77,7 +73,7 @@ function errorCategory(code: number): ErrorCategory {
   if (code === NOT_FOUND) return "not-found";
   if (code === TOO_LARGE) return "too-large";
   if (code === TOO_MANY_REQUESTS) return "flood";
-  if (code === CONFLICT) return "conflict";
+  if (code === CONFLICT) return "receiver-conflict";
   if (code >= SERVER_ERROR) return "server";
   return code === BAD_REQUEST ? "bad-request" : "other";
 }
@@ -85,43 +81,41 @@ function errorCategory(code: number): ErrorCategory {
 function apiError(code: number, description: string, retryAfter?: number): TelegramError {
   const category = errorCategory(code);
   const traits: ErrorTrait[] = [];
-  if (/thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/i.test(description) && code === BAD_REQUEST) traits.push("topic-not-found");
+  if (/thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/i.test(description)) traits.push("topic-not-found");
   if (/message is not modified/i.test(description)) traits.push("not-modified");
-  if (/message to edit not found/i.test(description) || (code === BAD_REQUEST && /message to unpin not found|message not found/i.test(description))) traits.push("message-not-found");
+  if (/message to edit not found|message to unpin not found|message not found/i.test(description)) traits.push("message-not-found");
   if (/PHOTO_|IMAGE_PROCESS_FAILED/i.test(description)) traits.push("invalid-photo");
-  if (code === BAD_REQUEST && /message can't be edited/i.test(description)) traits.push("cannot-edit");
-  if (code === BAD_REQUEST && /chat not found/i.test(description)) traits.push("chat-not-found");
-  if (code === BAD_REQUEST && /not enough rights|have no rights|CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|bot was kicked/i.test(description)) traits.push("no-rights");
-  if (code === BAD_REQUEST && /upgraded to a supergroup/i.test(description)) traits.push("chat-migrated");
+  if (/message can't be edited/i.test(description)) traits.push("cannot-edit");
+  if (/chat not found/i.test(description)) traits.push("chat-not-found");
+  if (/not enough rights|have no rights|CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|bot was kicked/i.test(description)) traits.push("no-rights");
+  if (/upgraded to a supergroup/i.test(description)) traits.push("chat-migrated");
   return new TelegramError(category, traits, description, retryAfter, `Telegram ${code}: ${description}`);
 }
 
-const personSchema = z.object({ id: z.number(), is_bot: z.boolean().optional(), first_name: z.string().optional(), last_name: z.string().optional(), username: z.string().optional() });
-const chatSchema = z.object({ id: z.number(), type: z.string().optional(), title: z.string().optional(), first_name: z.string().optional(), last_name: z.string().optional(), username: z.string().optional() });
-const attachmentSchema = z.object({ file_id: z.string(), file_name: z.string().optional(), mime_type: z.string().optional(), file_size: z.number().optional(), title: z.string().optional(), emoji: z.string().optional() });
+const personSchema = z.object({ id: z.number() });
+const chatSchema = z.object({ id: z.number() });
+const attachmentSchema = z.object({ file_id: z.string() });
 const callbackSchema = z.object({ id: z.string(), from: z.object({ id: z.number() }), data: z.string().optional(), message: z.object({ message_id: z.number(), chat: z.object({ id: z.number() }) }).optional() });
-const messageSchema = z.object({ message_id: z.number(), date: z.number().optional(), chat: chatSchema.optional(), from: z.unknown().optional(), sender_chat: z.unknown().optional(), message_thread_id: z.number().optional(), is_topic_message: z.boolean().optional(), text: z.string().optional(), caption: z.string().optional(), entities: z.array(z.object({ type: z.string() })).optional(), caption_entities: z.array(z.object({ type: z.string() })).optional(), media_group_id: z.string().optional(), reply_to_message: z.unknown().optional(), forum_topic_created: z.unknown().optional(), quote: z.object({ text: z.string(), is_manual: z.boolean().optional() }).optional(), external_reply: z.unknown().optional(), forward_origin: z.unknown().optional(), rich_message: z.unknown().optional(), location: z.object({ latitude: z.number(), longitude: z.number() }).optional() }).passthrough();
+const messageSchema = z.object({ message_id: z.number() }).passthrough();
+const entitiesSchema = z.array(z.object({ type: z.string() }).passthrough());
 const envelope = new Set(["message_id", "date", "edit_date", "chat", "from", "sender_chat", "message_thread_id", "is_topic_message", "reply_to_message", "external_reply", "quote", "forward_origin", "via_bot", "author_signature", "has_protected_content"]);
 
 function person(value: unknown): Person | undefined {
   const parsed = personSchema.safeParse(value);
   if (!parsed.success) return undefined;
-  const p = parsed.data;
-  return { id: p.id, isBot: p.is_bot ?? false, firstName: p.first_name ?? "", lastName: p.last_name, username: p.username };
+  return { id: parsed.data.id, isBot: field(value, "is_bot") === true, firstName: stringField(value, "first_name") ?? "", lastName: stringField(value, "last_name"), username: stringField(value, "username") };
 }
 
 function chat(value: unknown): Chat | undefined {
   const parsed = chatSchema.safeParse(value);
   if (!parsed.success) return undefined;
-  const c = parsed.data;
-  return { id: c.id, type: c.type ?? "", title: c.title, firstName: c.first_name, lastName: c.last_name, username: c.username };
+  return { id: parsed.data.id, type: stringField(value, "type") ?? "", title: stringField(value, "title"), firstName: stringField(value, "first_name"), lastName: stringField(value, "last_name"), username: stringField(value, "username") };
 }
 
 function attachment(value: unknown): Attachment | undefined {
   const parsed = attachmentSchema.safeParse(value);
   if (!parsed.success) return undefined;
-  const f = parsed.data;
-  return { reference: f.file_id, name: f.file_name, mimeType: f.mime_type, size: f.file_size, title: f.title, emoji: f.emoji };
+  return { reference: parsed.data.file_id, name: stringField(value, "file_name"), mimeType: stringField(value, "mime_type"), size: numberField(value, "file_size"), title: stringField(value, "title"), emoji: stringField(value, "emoji") };
 }
 
 function media(value: unknown): Pick<Message, "photo" | "document" | "voice" | "audio" | "video" | "videoNote" | "sticker"> {
@@ -147,17 +141,24 @@ function origin(value: unknown): Origin {
   return { kind: "unknown" };
 }
 
-function camel(value: string): string {
-  return value.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-}
-
 function stringField(value: unknown, key: string): string | undefined {
   const result = field(value, key);
   return typeof result === "string" ? result : undefined;
 }
 
+function numberField(value: unknown, key: string): number | undefined {
+  const result = field(value, key);
+  return typeof result === "number" ? result : undefined;
+}
+
 function values(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+
+// Telegram sends the expression as a string; any other defined value is stringified.
+function expression(value: unknown): string | undefined {
+  const raw = field(value, "expression");
+  return raw === undefined ? undefined : String(raw);
 }
 
 function inboundText(value: unknown): InboundRichText {
@@ -171,7 +172,7 @@ function inboundText(value: unknown): InboundRichText {
     case "bold": case "italic": case "strikethrough": case "code": return { kind, text };
     case "url": return { kind, text, url: stringField(value, "url") };
     case "customEmoji": return { kind, alternativeText: stringField(value, "alternative_text") };
-    case "mathematicalExpression": return { kind, expression: stringField(value, "expression") };
+    case "mathematicalExpression": return { kind, expression: expression(value) };
     case "button": { const button = field(value, "button"); return { kind, button: button === undefined ? undefined : inboundButton(button) }; }
     case "anchor": return { kind };
     default: return { kind: "unknown", text };
@@ -187,15 +188,13 @@ function richFile(value: unknown): RichFile {
 }
 
 function inboundBlock(value: unknown): RichBlock {
-  const kind = stringField(value, "type") ?? "";
+  const kind = camel(stringField(value, "type") ?? "");
   const text = field(value, "text");
   const credit = field(value, "credit");
   const caption = field(value, "caption");
   const captionCredit = field(caption, "credit");
   const summary = field(value, "summary");
   const location = field(value, "location");
-  const latitude = field(location, "latitude");
-  const longitude = field(location, "longitude");
   const rawSize = field(value, "size");
   const size = typeof rawSize === "number" || typeof rawSize === "string" ? Number(rawSize) : undefined;
   const content = text === undefined ? undefined : inboundText(text);
@@ -207,19 +206,19 @@ function inboundBlock(value: unknown): RichBlock {
     case "heading": return { kind, text: content, size };
     case "pre": return { kind, text: content, language: stringField(value, "language") };
     case "divider": case "anchor": case "thinking": return { kind };
-    case "mathematical_expression": return { kind: "mathematicalExpression", expression: stringField(value, "expression") };
-    case "list": return { kind, items: values(field(value, "items")).map(item => ({ label: stringField(item, "label"), hasCheckbox: Boolean(field(item, "has_checkbox")), isChecked: Boolean(field(item, "is_checked")), blocks: values(field(item, "blocks")).map(inboundBlock) })) };
+    case "mathematicalExpression": return { kind, expression: expression(value) };
+    case "list": return { kind, items: values(field(value, "items")).filter(item => typeof item === "object" && item !== null && !Array.isArray(item)).map(item => ({ label: stringField(item, "label"), hasCheckbox: Boolean(field(item, "has_checkbox")), isChecked: Boolean(field(item, "is_checked")), blocks: values(field(item, "blocks")).map(inboundBlock) })) };
     case "blockquote": return { kind, blocks: blocks(), credit: by };
-    case "expandable_blockquote": return { kind: "expandableBlockquote", text: content, credit: by };
+    case "expandableBlockquote": return { kind, text: content, credit: by };
     case "pullquote": return { kind, text: content, credit: by };
     case "collage": case "slideshow": return { kind, blocks: blocks(), caption: cap };
     case "table": return { kind, cells: values(field(value, "cells")).map(row => values(row).map(cell => inboundText(field(cell, "text")))) };
     case "details": return { kind, summary: summary === undefined ? undefined : inboundText(summary), blocks: blocks() };
-    case "map": return { kind, location: typeof location === "object" && location !== null ? { latitude: typeof latitude === "number" ? latitude : undefined, longitude: typeof longitude === "number" ? longitude : undefined } : undefined, caption: cap };
+    case "map": return { kind, location: typeof location === "object" && location !== null ? { latitude: numberField(location, "latitude"), longitude: numberField(location, "longitude") } : undefined, caption: cap };
     case "buttons": return { kind, buttons: values(field(value, "buttons")).map(inboundButton) };
-    case "photo": return { kind, photo: values(field(value, "photo")).map(richFile), caption: cap };
+    case "photo": { const photo = values(field(value, "photo")).at(-1); return { kind, photo: photo === undefined ? undefined : richFile(photo), caption: cap }; }
     case "video": case "animation": case "audio": case "document": return { kind, file: richFile(field(value, kind)), caption: cap };
-    case "voice_note": return { kind: "voiceNote", file: richFile(field(value, kind)), caption: cap };
+    case "voiceNote": return { kind, file: richFile(field(value, "voice_note")), caption: cap };
     default: return { kind: "unknown", text: content, blocks: blocks() };
   }
 }
@@ -244,25 +243,32 @@ function message(value: unknown, enclosing?: Chat): Message | undefined {
   const parsed = messageSchema.safeParse(value);
   if (!parsed.success) return undefined;
   const m = parsed.data;
-  const c = chat(m.chat) ?? enclosing;
+  const c = chat(m.chat) ?? (m.chat === undefined ? enclosing : undefined);
   if (!c) return undefined;
   const external = m.external_reply;
   const blocks = field(m.rich_message, "blocks");
-  return { id: m.message_id, date: m.date ?? 0, chat: c, sender: person(m.from), senderChat: chat(m.sender_chat), topicId: m.is_topic_message === true && m.message_thread_id !== GENERAL_TOPIC_ID ? m.message_thread_id : undefined, text: m.text, caption: m.caption, entities: m.entities, captionEntities: m.caption_entities, albumId: m.media_group_id, reply: message(m.reply_to_message, c), isTopicCreated: m.forum_topic_created !== undefined, quote: m.quote ? { text: m.quote.text, isManual: m.quote.is_manual === true } : undefined, externalReply: external ? { ...media(external), origin: origin(field(external, "origin")) } : undefined, forward: m.forward_origin ? origin(m.forward_origin) : undefined, rich: blocks === undefined ? undefined : inboundRich(blocks), location: m.location, serviceFields: Object.keys(m).filter(key => !envelope.has(key)).map(camel), ...media(m) };
+  const entities = entitiesSchema.safeParse(m.entities);
+  const captionEntities = entitiesSchema.safeParse(m.caption_entities);
+  const quoteText = stringField(m.quote, "text");
+  const latitude = numberField(m.location, "latitude");
+  const longitude = numberField(m.location, "longitude");
+  const topicId = numberField(m, "message_thread_id");
+  // A missing date is treated as an old message.
+  return { id: m.message_id, date: numberField(m, "date") ?? 0, chat: c, sender: person(m.from), senderChat: chat(m.sender_chat), topicId: m.is_topic_message === true && topicId !== GENERAL_TOPIC_ID ? topicId : undefined, text: stringField(m, "text"), caption: stringField(m, "caption"), entities: entities.success ? entities.data : undefined, captionEntities: captionEntities.success ? captionEntities.data : undefined, albumId: stringField(m, "media_group_id"), reply: message(m.reply_to_message, c), isTopicCreated: m.forum_topic_created !== undefined, quote: quoteText === undefined ? undefined : { text: quoteText, isManual: field(m.quote, "is_manual") === true }, externalReply: external ? { ...media(external), origin: origin(field(external, "origin")) } : undefined, forward: m.forward_origin ? origin(m.forward_origin) : undefined, rich: m.rich_message === undefined ? undefined : inboundRich(blocks), location: latitude === undefined || longitude === undefined ? undefined : { latitude, longitude }, serviceFields: Object.keys(m).filter(key => !envelope.has(key)).map(camel), ...media(m) };
 }
 
 // Bot API update in, contract update out; the single place the wire shape is read.
-export function mapUpdate(update: TelegramUpdate): Update {
+export function mapUpdate(update: WireUpdate): Update {
   const parsed = callbackSchema.safeParse(update.callback_query);
   const buttonPress: ButtonPress | undefined = parsed.success ? { id: parsed.data.id, senderId: parsed.data.from.id, data: parsed.data.data ?? "", message: parsed.data.message ? { id: parsed.data.message.message_id, chatId: parsed.data.message.chat.id } : undefined } : undefined;
-  return { id: update.update_id, message: message(update.message), buttonPress, invalidButtonPress: update.callback_query !== undefined && !parsed.success };
+  return { message: message(update.message), buttonPress, invalidButtonPress: update.callback_query !== undefined && !parsed.success };
 }
 
 function entity(e: Entity): object {
   return { type: e.type, offset: e.offset, length: e.length, ...(e.url === undefined ? {} : { url: e.url }), ...(e.language === undefined ? {} : { language: e.language }) };
 }
 
-function richText(text: RichText): unknown {
+function richText(text: OutboundRichText): unknown {
   if (typeof text === "string") return text;
   if (Array.isArray(text)) return text.map(richText);
   return text.type === "url" ? { type: text.type, text: richText(text.text), url: text.url } : { type: text.type, text: richText(text.text) };
@@ -454,7 +460,9 @@ export class BotApi implements TelegramApi {
     const updates = await this.call("getUpdates", { offset: this.offset, timeout: timeoutSec, allowed_updates: ["message", "callback_query"] }, updatesSchema, { signal, retry: false, waitMs: timeoutSec * MS_PER_SECOND });
     for (const update of updates) {
       if (signal?.aborted) return;
-      await handler(mapUpdate(update));
+      const mapped = mapUpdate(update);
+      if ("message" in update && !mapped.message) this.log.warn(`update ${update.update_id} contains an invalid message`);
+      await handler(mapped);
       this.offset = Math.max(this.offset, update.update_id + 1);
       if (this.opts.pollOffsetFile && this.botId !== undefined) {
         try { savePollOffset(this.opts.pollOffsetFile, this.botId, this.offset); }
@@ -463,10 +471,10 @@ export class BotApi implements TelegramApi {
     }
   }
 
-  async sendMessage(chatId: string, threadId: number | undefined, text: string, silent: boolean, entities?: Entity[], buttons?: Button[][], replyTo?: number): Promise<{ messageId: number }> {
+  async sendMessage(chatId: string, topicId: number | undefined, text: string, silent: boolean, entities?: Entity[], buttons?: Button[][], replyTo?: number): Promise<{ messageId: number }> {
     const sent = await this.call(
       "sendMessage",
-      { chat_id: chatId, ...(threadId === undefined ? {} : { message_thread_id: threadId }), text, disable_notification: silent, ...(entities?.length ? { entities: entities.map(entity) } : {}), ...keyboard(buttons), ...(replyTo === undefined ? {} : { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } }) },
+      { chat_id: chatId, ...(topicId === undefined ? {} : { message_thread_id: topicId }), text, disable_notification: silent, ...(entities?.length ? { entities: entities.map(entity) } : {}), ...keyboard(buttons), ...(replyTo === undefined ? {} : { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } }) },
       sentSchema,
       { sends: true },
     );
@@ -500,8 +508,8 @@ export class BotApi implements TelegramApi {
 
   // "typing…" in a topic for up to 5 seconds. One attempt: the next one is
   // seconds away anyway.
-  sendTyping(chatId: string, threadId: number): Promise<unknown> {
-    return this.call("sendChatAction", { chat_id: chatId, message_thread_id: threadId, action: "typing" }, z.unknown(), { retry: false });
+  sendTyping(chatId: string, topicId: number): Promise<unknown> {
+    return this.call("sendChatAction", { chat_id: chatId, message_thread_id: topicId, action: "typing" }, z.unknown(), { retry: false });
   }
 
   // Without an emoji the bot's reaction comes off.
@@ -509,20 +517,20 @@ export class BotApi implements TelegramApi {
     return this.call("setMessageReaction", { chat_id: chatId, message_id: messageId, reaction: emoji ? [{ type: "emoji", emoji }] : [] }, z.unknown());
   }
 
-  async sendRichMessage(chatId: string, threadId: number, blocks: Block[], silent: boolean): Promise<{ messageId: number }> {
-    const sent = await this.call("sendRichMessage", { chat_id: chatId, message_thread_id: threadId, rich_message: { blocks: blocks.map(richBlock) }, disable_notification: silent }, sentSchema, { sends: true });
+  async sendRichMessage(chatId: string, topicId: number, blocks: Block[], silent: boolean): Promise<{ messageId: number }> {
+    const sent = await this.call("sendRichMessage", { chat_id: chatId, message_thread_id: topicId, rich_message: { blocks: blocks.map(richBlock) }, disable_notification: silent }, sentSchema, { sends: true });
     return { messageId: sent.message_id };
   }
 
   // One file by the method of its kind, several as a media group with the
   // caption on the first item (Telegram shows it under the album).
-  sendFiles(chatId: string, threadId: number | undefined, files: OutFile[], caption: string, captionEntities: Entity[] | undefined, silent: boolean): Promise<unknown> {
+  sendFiles(chatId: string, topicId: number | undefined, files: OutFile[], caption: string, captionEntities: Entity[] | undefined, silent: boolean): Promise<unknown> {
     const cap = caption ? { caption, ...(captionEntities?.length ? { caption_entities: captionEntities.map(entity) } : {}) } : {};
     const single = files.length === 1 ? files[0] : undefined;
     const form = () => {
       const f = new FormData();
       f.set("chat_id", chatId);
-      if (threadId !== undefined) f.set("message_thread_id", String(threadId));
+      if (topicId !== undefined) f.set("message_thread_id", String(topicId));
       f.set("disable_notification", String(silent));
       if (single) {
         f.set(single.kind, Bun.file(single.path), single.name);
@@ -560,8 +568,8 @@ export class BotApi implements TelegramApi {
     return { topicId: topic.message_thread_id, name: topic.name };
   }
 
-  editForumTopic(chatId: string, threadId: number, name: string): Promise<true> {
-    return this.call("editForumTopic", { chat_id: chatId, message_thread_id: threadId, name }, z.literal(true));
+  editForumTopic(chatId: string, topicId: number, name: string): Promise<true> {
+    return this.call("editForumTopic", { chat_id: chatId, message_thread_id: topicId, name }, z.literal(true));
   }
 
   async downloadFile(fileId: string, destDir: string): Promise<string> {

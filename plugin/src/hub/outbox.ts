@@ -2,8 +2,7 @@ import type { Logger } from "../shared/log.ts";
 import type { Entity } from "../shared/markdown.ts";
 import type { OutFile } from "../shared/media.ts";
 import type { ResolutionKind } from "../shared/protocol.ts";
-import type { Block } from "./rich-out.ts";
-import type { Button } from "./telegram.ts";
+import type { Block, Button } from "./telegram.ts";
 
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "fs";
 import { dirname } from "path";

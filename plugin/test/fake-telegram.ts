@@ -312,6 +312,12 @@ export function topicMsg(o: {
   });
 }
 
+// The id Telegram gave the message of an update, as a test wants to name it.
+export function messageIdOf(u: Update): number | undefined {
+  const id = field(field(u, "message"), "message_id");
+  return typeof id === "number" ? id : undefined;
+}
+
 // A press of an inline button under a bot message in the group.
 export function buttonPress(o: { chatId: number | string; fromId: number | string; messageId: number; data: string }): Update {
   return updateSchema.parse({

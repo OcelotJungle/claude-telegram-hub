@@ -4,7 +4,7 @@ import type { VideoMeta } from "../shared/media.ts";
 import { rmSync, statSync } from "fs";
 import { z } from "zod";
 
-// Bot API thumbnail limits: a JPEG of at most 320 px a side, under 200 kB.
+// Every transport accepts a JPEG of at most 320 px a side, under 200 kB; the Bot API limits are strictest.
 const THUMB_SIDE = 320;
 const MAX_THUMB = 200 * 1024;
 // ffmpeg's JPEG quality: 2 is the best, 31 the worst.

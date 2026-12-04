@@ -1,6 +1,19 @@
 import type { Entity } from "../shared/markdown.ts";
 import type { OutFile } from "../shared/media.ts";
-import type { Block } from "./rich-out.ts";
+
+export type OutboundRichText = string | OutboundRichText[]
+  | { type: "bold" | "italic" | "strikethrough" | "code"; text: OutboundRichText }
+  | { type: "url"; text: OutboundRichText; url: string };
+export type ListItem = { blocks: Block[]; hasCheckbox?: true; isChecked?: true; type?: "1"; value?: number };
+export type Cell = { text: OutboundRichText; isHeader?: true; align: "left" | "center" | "right"; valign: "middle" };
+export type Block =
+  | { type: "paragraph"; text: OutboundRichText }
+  | { type: "heading"; size: number; text: OutboundRichText }
+  | { type: "pre"; text: string; language?: string }
+  | { type: "blockquote"; blocks: Block[] }
+  | { type: "list"; items: ListItem[] }
+  | { type: "table"; cells: Cell[][]; isBordered?: true; isStriped?: true }
+  | { type: "divider" };
 
 export type FileReference = string;
 export type Button = { text: string; data: string };
@@ -39,7 +52,7 @@ export type RichBlock =
   | { kind: "details"; summary?: RichText; blocks: RichBlock[] }
   | { kind: "map"; location?: { latitude?: number; longitude?: number }; caption?: RichCaption }
   | { kind: "buttons"; buttons: RichButton[] }
-  | { kind: "photo"; photo: RichFile[]; caption?: RichCaption }
+  | { kind: "photo"; photo?: RichFile; caption?: RichCaption }
   | { kind: "video" | "animation" | "audio" | "voiceNote" | "document"; file?: RichFile; caption?: RichCaption }
   | { kind: "unknown"; text?: RichText; blocks: RichBlock[] };
 export type RichMessage = { blocks: RichBlock[]; photos: FileReference[] };
@@ -65,10 +78,10 @@ export type Message = Media & {
   serviceFields: string[];
 };
 export type ButtonPress = { id: string; senderId: number; data: string; message?: { id: number; chatId: number } };
-export type Update = { id?: number; message?: Message; buttonPress?: ButtonPress; invalidButtonPress?: boolean };
+export type Update = { message?: Message; buttonPress?: ButtonPress; invalidButtonPress?: boolean };
 export type MessageResult = { messageId: number };
 export type TopicResult = { topicId: number; name: string };
-export type ErrorCategory = "unauthorized" | "forbidden" | "not-found" | "bad-request" | "too-large" | "flood" | "conflict" | "server" | "other";
+export type ErrorCategory = "unauthorized" | "forbidden" | "not-found" | "bad-request" | "too-large" | "flood" | "receiver-conflict" | "server" | "other";
 export type ErrorTrait = "topic-not-found" | "not-modified" | "message-not-found" | "cannot-edit" | "chat-not-found" | "no-rights" | "chat-migrated" | "invalid-photo";
 
 export class TelegramError extends Error {

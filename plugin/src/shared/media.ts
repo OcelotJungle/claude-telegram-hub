@@ -2,13 +2,13 @@ import { extname } from "path";
 import { z } from "zod";
 
 export const BYTES_PER_MB = 1024 * 1024;
-// Bot API upload limits.
+// Limits accepted by every transport: the Bot API's are strictest, and queued items can use either transport.
 export const MAX_UPLOAD = 50 * BYTES_PER_MB;
 export const MAX_PHOTO = 10 * BYTES_PER_MB;
 export const MAX_CAPTION = 1024;
 export const MAX_ALBUM = 10;
 
-// Also the Bot API method suffix (sendPhoto…) and the upload field name.
+// The hub's kind of file.
 export type FileKind = "photo" | "video" | "audio" | "animation" | "document";
 
 // What Telegram needs to show a video with a preview, its duration and

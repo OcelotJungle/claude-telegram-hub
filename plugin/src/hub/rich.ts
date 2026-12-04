@@ -20,8 +20,7 @@ function blocks(list: RichBlock[], paths: Paths): string {
 }
 
 function block(b: RichBlock, paths: Paths): string {
-  const type = b.kind;
-  switch (type) {
+  switch (b.kind) {
     case "paragraph":
     case "footer":
       return text(b.text);
@@ -55,7 +54,7 @@ function block(b: RichBlock, paths: Paths): string {
     case "buttons":
       return b.buttons.map(button).join(" · ");
     case "photo": {
-      const id = b.photo.at(-1)?.reference;
+      const id = b.photo?.reference;
       const path = id === undefined ? undefined : paths.get(id);
       return withCaption(path ? `(photo: ${path})` : media("photo", undefined, id), b.caption);
     }
@@ -66,7 +65,7 @@ function block(b: RichBlock, paths: Paths): string {
     case "document": {
       const f = b.file;
       const name = f?.title ?? f?.name;
-      return withCaption(media(type === "voiceNote" ? "voice note" : type, name, f?.reference), b.caption);
+      return withCaption(media(b.kind === "voiceNote" ? "voice note" : b.kind, name, f?.reference), b.caption);
     }
     case "unknown":
       return b.text !== undefined ? text(b.text) : blocks(b.blocks, paths);
@@ -87,8 +86,8 @@ function listItem(item: RichListItem, paths: Paths): string {
 }
 
 // Other files retain their reference for download_attachment to fetch.
-export function media(kind: string, name: string | undefined, fileId: string | undefined): string {
-  return `(${kind}${name ? `: ${name}` : ""}${fileId ? `, file_id: ${fileId}` : ""})`;
+export function media(kind: string, name: string | undefined, reference: string | undefined): string {
+  return `(${kind}${name ? `: ${name}` : ""}${reference ? `, file_id: ${reference}` : ""})`;
 }
 
 function quote(body: string, credit: RichText | undefined): string {

@@ -1,8 +1,10 @@
 import type { Token, Tokens } from "marked";
+import type { Block, Cell, ListItem, OutboundRichText as RichText } from "./telegram.ts";
 
 import { decodeHTML } from "entities";
 import { Lexer } from "marked";
 import { z } from "zod";
+import { camel } from "../shared/case.ts";
 import { isMarked } from "../shared/markdown.ts";
 
 // Agent text (CommonMark + GFM) as a rich message in blocks (Bot API 10.1),
@@ -18,23 +20,6 @@ export const MAX_RICH_BLOCKS = 500;
 // Between the Markdown of the top-level blocks of a piece.
 const BLOCK_SEPARATOR = "\n\n";
 
-// The blocks made here include plain strings and arrays of rich text.
-export type RichText =
-  | string
-  | RichText[]
-  | { type: "bold" | "italic" | "strikethrough" | "code"; text: RichText }
-  | { type: "url"; text: RichText; url: string };
-type ListItem = { blocks: Block[]; hasCheckbox?: true; isChecked?: true; type?: "1"; value?: number };
-type Cell = { text: RichText; isHeader?: true; align: "left" | "center" | "right"; valign: "middle" };
-export type Block =
-  | { type: "paragraph"; text: RichText }
-  | { type: "heading"; size: number; text: RichText }
-  | { type: "pre"; text: string; language?: string }
-  | { type: "blockquote"; blocks: Block[] }
-  | { type: "list"; items: ListItem[] }
-  | { type: "table"; cells: Cell[][]; isBordered?: true; isStriped?: true }
-  | { type: "divider" };
-
 // Blocks as the hub's queue file keeps them.
 const richTextSchema: z.ZodType<RichText> = z.lazy(() =>
   z.union([
@@ -46,7 +31,7 @@ const richTextSchema: z.ZodType<RichText> = z.lazy(() =>
 );
 const listItemSchema: z.ZodType<ListItem> = z.lazy(() =>
   z.object({
-    blocks: z.array(blockSchema),
+    blocks: z.array(nestedBlockSchema),
     hasCheckbox: z.literal(true).optional(),
     isChecked: z.literal(true).optional(),
     type: z.literal("1").optional(),
@@ -63,19 +48,20 @@ const cellSchema: z.ZodType<Cell> = z.object({
 function queueKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(queueKeys);
   if (typeof value !== "object" || value === null) return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()), queueKeys(item)]));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [camel(key), queueKeys(item)]));
 }
-export const blockSchema: z.ZodType<Block> = z.lazy(() =>
-  z.preprocess(queueKeys, z.union([
+const nestedBlockSchema: z.ZodType<Block> = z.lazy(() =>
+  z.union([
     z.object({ type: z.literal("paragraph"), text: richTextSchema }),
     z.object({ type: z.literal("heading"), size: z.number(), text: richTextSchema }),
     z.object({ type: z.literal("pre"), text: z.string(), language: z.string().optional() }),
-    z.object({ type: z.literal("blockquote"), blocks: z.array(blockSchema) }),
+    z.object({ type: z.literal("blockquote"), blocks: z.array(nestedBlockSchema) }),
     z.object({ type: z.literal("list"), items: z.array(listItemSchema) }),
     z.object({ type: z.literal("table"), cells: z.array(z.array(cellSchema)), isBordered: z.literal(true).optional(), isStriped: z.literal(true).optional() }),
     z.object({ type: z.literal("divider") }),
-  ])),
+  ]),
 );
+export const blockSchema: z.ZodType<Block> = z.preprocess(queueKeys, nestedBlockSchema);
 
 // One rich message: its Markdown source and blocks. A single block too big
 // for a rich message has no blocks and goes as plain formatted text.

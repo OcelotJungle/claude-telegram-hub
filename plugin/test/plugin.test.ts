@@ -16,7 +16,7 @@ import { arr, field } from "../src/shared/guards.ts";
 import { TURN_DECISION_MS } from "../src/transcript/relay.ts";
 import { SETTLE_MS as SUBAGENT_SETTLE_MS } from "../src/transcript/subagents.ts";
 import { noAttemptTimeouts } from "./api-timers.ts";
-import { buttonPress, FakeTelegram, topicMsg } from "./fake-telegram.ts";
+import { buttonPress, FakeTelegram, messageIdOf, topicMsg } from "./fake-telegram.ts";
 import { manualClock } from "./manual-clock.ts";
 import { memLogger, NO_PACE, settled, tempDir, trackWindow, waitFor as waitForReal } from "./helpers.ts";
 import { realTimers } from "../src/shared/timers.ts";
@@ -468,7 +468,7 @@ describe("PluginCore", () => {
     const u = topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text: "\u043a\u0430\u043a \u0434\u0435\u043b\u0430?" });
     fake.pushUpdate(u);
     await waitFor(() => channel.length === 1, 3000, "channel message");
-    const id = u.message?.message_id;
+    const id = messageIdOf(u);
     await waitFor(() => fake.callsOf("setMessageReaction").length === 1, 3000, "reaction set");
     append({
       type: "user",
@@ -505,7 +505,7 @@ describe("PluginCore", () => {
     expect(interrupts.map(i => [i.channelBefore, i.channelAfter])).toEqual([[0, 0]]);
     expect(channel.map(m => m.content)).toEqual(["\u0441\u043c\u043e\u0442\u0440\u0438 \u0432 src"]);
     const prompt = interrupts[0].prompt;
-    expect(prompt).toContain(`message_id="${u.message?.message_id}"`);
+    expect(prompt).toContain(`message_id="${messageIdOf(u)}"`);
     expect(prompt).toContain(">\n\u0441\u0442\u043e\u043f, \u043d\u0435 \u0442\u0443\u0434\u0430\n</channel>");
   });
 
@@ -548,7 +548,7 @@ describe("PluginCore", () => {
     await settled(hub, { fake });
     expect(channel).toEqual([]);
     expect(interrupts[0].prompt).toStartWith(`${STOP_ORDER}\n<channel `);
-    expect(interrupts[0].prompt).toContain(`message_id="${u.message?.message_id}"`);
+    expect(interrupts[0].prompt).toContain(`message_id="${messageIdOf(u)}"`);
   });
 
   test("a bare \"!\" whose interrupt fails still arrives as the stop order", async () => {

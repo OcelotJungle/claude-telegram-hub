@@ -6,8 +6,7 @@ import { z } from "zod";
 
 const INDENT = "   ";
 
-// A Bot API MessageEntity. Offsets and lengths count UTF-16 code units, as
-// JavaScript string indices do.
+// A formatting span with Telegram's type names and UTF-16 offsets; each transport maps it.
 export type Entity = {
   type: "bold" | "italic" | "strikethrough" | "code" | "pre" | "text_link" | "blockquote";
   offset: number;

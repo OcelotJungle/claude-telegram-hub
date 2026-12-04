@@ -281,12 +281,16 @@ function classify(e: unknown): Failure {
 }
 
 function isSetupFailure(e: TelegramError): boolean {
-  return e.category === "bad-request" && (e.traits.includes("chat-not-found") || e.traits.includes("no-rights") || e.traits.includes("chat-migrated"));
+  return e.traits.includes("chat-not-found") || e.traits.includes("no-rights") || e.traits.includes("chat-migrated");
+}
+
+function isTopicNotFound(e: unknown): boolean {
+  return e instanceof TelegramError && e.category === "bad-request" && e.traits.includes("topic-not-found");
 }
 
 function isPermanentPollEffectFailure(e: unknown): boolean {
-  return e instanceof TelegramError && (e.traits.includes("topic-not-found") || (e.category === "bad-request" &&
-    (e.traits.includes("not-modified") || e.traits.includes("message-not-found") || e.traits.includes("cannot-edit") || e.traits.includes("chat-not-found"))));
+  return e instanceof TelegramError && e.category === "bad-request" &&
+    (e.traits.includes("topic-not-found") || e.traits.includes("not-modified") || e.traits.includes("message-not-found") || e.traits.includes("cannot-edit") || e.traits.includes("chat-not-found"));
 }
 
 // The single Telegram poller on the machine. Plugins (one per Claude Code
@@ -1936,7 +1940,7 @@ ${msg.text}`);
     try {
       return await send(threadId);
     } catch (e) {
-      if (!(e instanceof TelegramError && e.traits.includes("topic-not-found"))) throw e;
+      if (!isTopicNotFound(e)) throw e;
       // The topic was deleted by hand: give the session a new one.
       this.endSessionPolls(sessionId, "its Telegram topic was deleted");
       const newId = await this.createTopic(api, groupId, sessionId);
@@ -1981,13 +1985,17 @@ ${msg.text}`);
         }
       }
       try {
+        const received = () => {
+          this.botReady = true;
+          if (failures) this.log.info("Telegram polling works again");
+          failures = 0;
+        };
         await api.receive(this.opts.pollTimeoutSec ?? POLL_TIMEOUT_SEC, async u => {
+          received();
           try { await this.handleUpdate(api, u); }
-          catch (error) { this.log.error(`update ${u.id} failed: ${error}`); }
+          catch (error) { this.log.error(`update ${u.message?.id ?? (u.buttonPress ? `button press ${u.buttonPress.id}` : "unknown")} failed: ${error}`); }
         }, this.abort.signal);
-        this.botReady = true;
-        if (failures) this.log.info("Telegram polling works again");
-        failures = 0;
+        received();
       } catch (e) {
         if (!this.running) return;
         this.botReady = false;
@@ -1999,7 +2007,7 @@ ${msg.text}`);
         }
         failures++;
         const delay = Math.min((this.opts.pollRetryBaseMs ?? POLL_RETRY_BASE_MS) * failures, MAX_POLL_DELAY_MS);
-        const conflict = e.category === "conflict";
+        const conflict = e.category === "receiver-conflict";
         this.log.warn(`${conflict ? "another poller uses this bot token" : `receiving updates failed: ${e}`}; retry in ${delay}ms`);
         await this.timers.sleep(delay);
         continue;

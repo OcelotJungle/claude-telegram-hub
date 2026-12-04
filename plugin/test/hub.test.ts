@@ -23,7 +23,7 @@ import { askQuestions, askToolInputSchema, MAX_OPTIONS, MAX_QUESTIONS, MIN_OPTIO
 import { toTelegram } from "../src/shared/markdown.ts";
 import { notifies } from "../src/shared/notification.ts";
 import { FakeExec } from "./fake-exec.ts";
-import { buttonPress, FakeTelegram, topicMsg } from "./fake-telegram.ts";
+import { buttonPress, FakeTelegram, messageIdOf, topicMsg } from "./fake-telegram.ts";
 import { hasFfmpeg, makeVideo, memLogger, must, NO_PACE, settled, tempDir, waitFor, wsClient } from "./helpers.ts";
 import { noAttemptTimeouts } from "./api-timers.ts";
 import { manualClock } from "./manual-clock.ts";
@@ -528,7 +528,7 @@ describe("inbound", () => {
     fake.pushUpdate(u);
     await closeBatch(clock);
     await a.next("inbound");
-    a.send({ type: "seen", messageIds: [u.message?.message_id] });
+    a.send({ type: "seen", messageIds: [messageIdOf(u)] });
     await settle();
     await clock.advance(REACTION_DELAY_MS * 2);
     await settle();
@@ -539,7 +539,7 @@ describe("inbound", () => {
     await startHub();
     const a = await enabled("a");
     const u = topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text: "\u043f\u0440\u0438\u0432\u0435\u0442" });
-    const id = u.message?.message_id;
+    const id = messageIdOf(u);
     fake.pushUpdate(u);
     await a.nextNew("inbound");
     await waitFor(() => fake.callsOf("setMessageReaction").length === 1);
@@ -557,7 +557,7 @@ describe("inbound", () => {
     fake.pushUpdate(u);
     await a.nextNew("inbound");
     await waitFor(() => fake.callsOf("setMessageReaction").length === 1);
-    a.send({ type: "seen", messageIds: [u.message?.message_id] });
+    a.send({ type: "seen", messageIds: [messageIdOf(u)] });
     await waitFor(() => fake.callsOf("setMessageReaction").length === 3, 3000);
     expect(fake.callsOf("setMessageReaction").map(c => arr(c.reaction).length)).toEqual([1, 1, 0]);
   });
@@ -664,8 +664,8 @@ describe("inbound", () => {
     const u = topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text, extra: { entities } });
     fake.pushUpdate(u);
     expect((await a.nextNew("inbound")).content).toBe(text);
-    const line = log.lines.find(l => l.includes(`message ${u.message?.message_id}`));
-    expect(line).toBe(`INFO message ${u.message?.message_id} in topic 100 → session a: text, ${text.length} chars, entities bold, code`);
+    const line = log.lines.find(l => l.includes(`message ${messageIdOf(u)}`));
+    expect(line).toBe(`INFO message ${messageIdOf(u)} in topic 100 → session a: text, ${text.length} chars, entities bold, code`);
   });
 
   // What Telegram makes of a Markdown file pasted into the chat.
@@ -677,7 +677,7 @@ describe("inbound", () => {
     fake.pushUpdate(u);
     const msg = await a.nextNew("inbound");
     expect(msg.content).toBe("## \u041f\u043b\u0430\u043d\n\n\u0421\u043d\u0430\u0447\u0430\u043b\u0430 **v2g1**");
-    expect(log.lines).toContain(`INFO message ${u.message?.message_id} in topic 100 → session a: rich_message, 25 chars`);
+    expect(log.lines).toContain(`INFO message ${messageIdOf(u)} in topic 100 → session a: rich_message, 25 chars`);
   });
 
   test("photos of a rich message are downloaded into the inbox, other files keep their file_id", async () => {
@@ -877,7 +877,7 @@ describe("batching", () => {
     await startHub();
     const a = await enabled("a");
     const us = [msg("one"), msg("two"), msg("three")];
-    const ids = us.map(u => u.message?.message_id);
+    const ids = us.map(u => messageIdOf(u));
     for (const u of us) fake.pushUpdate(u);
     await a.nextNew("inbound");
     await waitFor(() => fake.callsOf("setMessageReaction").length === 3);
@@ -1691,6 +1691,20 @@ describe("polling", () => {
     fake.failNext("getUpdates", { code: 502, description: "Bad Gateway" });
     await startHub();
     await waitFor(() => log.lines.some(l => l.includes("Telegram polling works again")), 3000, "recovery in log");
+  });
+
+  test("after failed polls the hub is ready as soon as an update arrives, before that update's handler finishes", async () => {
+    fake.failNext("getUpdates", { code: 502, description: "Bad Gateway" });
+    // A stale mode button is answered at once, and the answer is the call the handler waits for: the test holds it until it has looked at the hub.
+    const release = fake.holdNext("answerCallbackQuery");
+    await startHub();
+    fake.pushUpdate(buttonPress({ chatId: GROUP, fromId: ME, messageId: fake.lastMessageId, data: "m:00000000-0000-0000-0000-000000000000:auto" }));
+    await waitFor(() => fake.callsOf("answerCallbackQuery").length > 0, WAIT_MS, "the press's handler is held");
+    expect(hub["botReady"]).toBe(true);
+    expect(log.lines.some(l => l.includes("Telegram polling works again"))).toBe(true);
+    release();
+    // Telegram keeps an update until a poll confirms it, and a poll confirms it only once its handler has finished.
+    await waitFor(() => fake.unconfirmedUpdates === 0, WAIT_MS, "the press handled");
   });
 
   test("the hub keeps trying until Telegram answers", async () => {

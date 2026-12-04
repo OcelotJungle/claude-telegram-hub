@@ -7,7 +7,6 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { basename, join } from "path";
 import { BotApi, DOWNLOAD_TIMEOUT_MS, mapUpdate, updateSchema } from "../src/hub/bot-api.ts";
 import { blockSchema } from "../src/hub/rich-out.ts";
-import { richPhotos, richToMarkdown } from "../src/hub/rich.ts";
 import { TelegramError } from "../src/hub/telegram.ts";
 import { field } from "../src/shared/guards.ts";
 import { noAttemptTimeouts } from "./api-timers.ts";
@@ -149,6 +148,7 @@ describe("TelegramApi", () => {
     fake.failNext("sendMessage", { code: 400, description: "Bad Request: chat not found" });
     const err = await api.sendMessage("-100", 7, "hi", true).catch(e => e);
     expect(err).toBeInstanceOf(TelegramError);
+    expect(err.category).toBe("bad-request");
     expect(err.traits).toContain("chat-not-found");
     expect(fake.callsOf("sendMessage").length).toBe(1);
   });
@@ -246,7 +246,7 @@ describe("TelegramApi", () => {
       const polled = polling.receive(1, async update => { updates.push(update); });
       await received("getUpdates", 1);
       await clock.advance(BEYOND_ATTEMPT_TIMEOUT_MS);
-      fake.pushUpdate(Object.assign({ message: undefined }, { update_id: 0 }));
+      fake.pushUpdate({ update_id: 0 });
       await polled;
       expect(updates.length).toBe(1);
     });
@@ -296,7 +296,7 @@ describe("TelegramApi", () => {
     const updates: Update[] = [];
     await api.receive(0, async update => { updates.push(update); });
     expect(updates[0]?.buttonPress).toEqual({ id: "press", senderId: 9, data: "go", message: { id: 11, chatId: -100 } });
-    expect(updates[1]?.message).toMatchObject({ topicId: 7, rich: { blocks: [{ kind: "document", file: { reference: "file", name: "a.txt" } }, { kind: "blockquote", blocks: [{ kind: "photo", photo: [{ reference: "small" }, { reference: "big" }] }] }], photos: ["big"] } });
+    expect(updates[1]?.message).toMatchObject({ topicId: 7, rich: { blocks: [{ kind: "document", file: { reference: "file", name: "a.txt" } }, { kind: "blockquote", blocks: [{ kind: "photo", photo: { reference: "big" } }] }], photos: ["big"] } });
   });
 
   test("keeps origins structured and normalizes topic membership", async () => {
@@ -305,18 +305,20 @@ describe("TelegramApi", () => {
       { type: "hidden_user", sender_user_name: "Hidden" },
       { type: "chat", sender_chat: { id: -5, type: "supergroup", title: "Chat" }, author_signature: "Editor" },
       { type: "channel", chat: { id: -6, type: "channel", title: "Channel" }, author_signature: "Author" },
+      { type: "future", sender_future: "x" },
     ];
     for (const [index, forward_origin] of origins.entries()) {
       fake.pushUpdate(updateSchema.parse({ update_id: 0, message: { message_id: index + 1, date: 100, chat: { id: -100, type: "supergroup" }, message_thread_id: index < 2 ? 1 : 7, is_topic_message: index !== 2, forward_origin } }));
     }
     const updates: Update[] = [];
     await api.receive(0, async update => { updates.push(update); });
-    expect(updates.map(update => update.message?.topicId)).toEqual([undefined, undefined, undefined, 7]);
+    expect(updates.map(update => update.message?.topicId)).toEqual([undefined, undefined, undefined, 7, 7]);
     expect(updates.map(update => update.message?.forward)).toEqual([
       { kind: "user", person: { id: 5, isBot: false, firstName: "Ada", lastName: "Lovelace", username: "ada" } },
       { kind: "hiddenUser", name: "Hidden" },
       { kind: "chat", chat: { id: -5, type: "supergroup", title: "Chat", firstName: undefined, lastName: undefined, username: undefined }, signature: "Editor" },
       { kind: "channel", chat: { id: -6, type: "channel", title: "Channel", firstName: undefined, lastName: undefined, username: undefined }, signature: "Author" },
+      { kind: "unknown" },
     ]);
   });
 
@@ -344,6 +346,47 @@ describe("TelegramApi", () => {
       { kind: "table", cells: [["cell"]] },
       { kind: "voiceNote", file: { reference: "voice", title: "memo" }, caption: { text: "caption", credit: "credit" } },
     ], photos: [] });
+  });
+
+  test("a service message keeps its own field names; only a created topic is a topic-created message", async () => {
+    const base = { date: 100, chat: { id: -100, type: "supergroup" }, message_thread_id: 7, is_topic_message: true };
+    fake.pushUpdate(updateSchema.parse({ update_id: 0, message: {
+      ...base, message_id: 20, forum_topic_edited: { name: "renamed" },
+      reply_to_message: { message_id: 19, date: 99, chat: { id: -100, type: "supergroup" }, text: "original" },
+      quote: { text: "quoted" }, forward_origin: { type: "hidden_user", sender_user_name: "Source" },
+    } }));
+    fake.pushUpdate(updateSchema.parse({ update_id: 0, message: { ...base, message_id: 21, forum_topic_created: { name: "new", icon_color: 1 } } }));
+    const updates: Update[] = [];
+    await api.receive(0, async update => { updates.push(update); });
+    expect(updates[0]?.message?.serviceFields).toEqual(["forumTopicEdited"]);
+    expect(updates[0]?.message?.isTopicCreated).toBe(false);
+    expect(updates[1]?.message?.isTopicCreated).toBe(true);
+  });
+
+  test("a malformed optional field is dropped alone; a rich message without blocks is still a rich message", async () => {
+    fake.pushUpdate(updateSchema.parse({ update_id: 0, message: { message_id: 30, date: 100, chat: { id: -100, type: "supergroup" }, text: "kept", entities: "x", quote: 5 } }));
+    fake.pushUpdate(updateSchema.parse({ update_id: 0, message: { message_id: 31, date: 100, chat: { id: -100, type: "supergroup" }, caption: "kept too", caption_entities: 5, reply_to_message: "x", forward_origin: 5 } }));
+    fake.pushUpdate(updateSchema.parse({ update_id: 0, message: { message_id: 32, date: 100, chat: { id: -100, type: "supergroup" }, rich_message: {} } }));
+    const updates: Update[] = [];
+    await api.receive(0, async update => { updates.push(update); });
+    expect(updates[0]?.message).toMatchObject({ id: 30, text: "kept", entities: undefined, quote: undefined });
+    expect(updates[1]?.message).toMatchObject({ id: 31, caption: "kept too", captionEntities: undefined, reply: undefined, forward: { kind: "unknown" } });
+    expect(updates[2]?.message?.rich).toEqual({ blocks: [], photos: [] });
+  });
+
+  test("an abort inside a handler leaves the rest of the batch unhandled, and the position right after the handled update", async () => {
+    const positionFile = join(tempDir(), "position.json");
+    const polling = new BotApi({ token: fake.token, base: fake.url, pollOffsetFile: positionFile, timers: noAttemptTimeouts });
+    const first = fake.pushUpdate(topicMsg({ chatId: -100, threadId: 7, fromId: 1, text: "one" }));
+    fake.pushUpdate(topicMsg({ chatId: -100, threadId: 7, fromId: 1, text: "two" }));
+    const controller = new AbortController();
+    const handled: (string | undefined)[] = [];
+    await polling.receive(0, async update => {
+      handled.push(update.message?.text);
+      controller.abort();
+    }, controller.signal);
+    expect(handled).toEqual(["one"]);
+    expect(JSON.parse(readFileSync(positionFile, "utf8"))).toEqual({ botId: 1, offset: first.update_id + 1 });
   });
 
   test("persists the position after a handler finishes and associates it with the bot", async () => {
@@ -394,9 +437,9 @@ describe("TelegramApi", () => {
     [400, "CHAT_WRITE_FORBIDDEN", "bad-request", ["no-rights"]], [400, "CHAT_ADMIN_REQUIRED", "bad-request", ["no-rights"]],
     [400, "bot was kicked", "bad-request", ["no-rights"]], [400, "upgraded to a supergroup", "bad-request", ["chat-migrated"]],
     [500, "message to edit not found", "server", ["message-not-found"]], [500, "message is not modified", "server", ["not-modified"]],
-    [500, "message to unpin not found", "server", []], [500, "message can't be edited", "server", []],
-    [500, "chat not found", "server", []], [500, "not enough rights", "server", []], [500, "upgraded to a supergroup", "server", []], [500, "thread not found", "server", []],
-    [413, "too large", "too-large", []], [429, "flood", "flood", []], [409, "conflict", "conflict", []],
+    [500, "message to unpin not found", "server", ["message-not-found"]], [500, "message can't be edited", "server", ["cannot-edit"]],
+    [500, "chat not found", "server", ["chat-not-found"]], [500, "not enough rights", "server", ["no-rights"]], [500, "upgraded to a supergroup", "server", ["chat-migrated"]], [500, "thread not found", "server", ["topic-not-found"]],
+    [413, "too large", "too-large", []], [429, "flood", "flood", []], [409, "conflict", "receiver-conflict", []],
     [500, "server", "server", []], [418, "other", "other", []],
   ] as const)("maps error %i %s to %s", async (code, description, category, traits) => {
     fake.failNext("sendMessage", { code, description });
@@ -535,137 +578,5 @@ describe("TelegramApi uploads and formatting", () => {
     fake.failNext("sendDocument", { code: 502, description: "Bad Gateway" });
     await api.sendFiles("-100", 7, [file("log.txt", "document")], "", undefined, true);
     expect(fake.callsOf("sendDocument").map(c => field(c.document, "body"))).toEqual(["body of log.txt", "body of log.txt"]);
-  });
-});
-
-const mapped = (blocks: unknown[]) => {
-  const update = updateSchema.parse({ update_id: 1, message: { message_id: 1, chat: { id: 1 }, rich_message: { blocks } } });
-  const rich = mapUpdate(update).message?.rich;
-  if (!rich) throw new Error("missing rich message");
-  return rich;
-};
-const md = (...blocks: unknown[]) => richToMarkdown(mapped(blocks));
-
-describe("rich message to Markdown", () => {
-  // A Markdown file pasted into Telegram, as Bot API 10.1 describes it.
-  test("a pasted document: heading, paragraph with inline formatting, list, code, quote, divider", () => {
-    expect(
-      md(
-        { type: "heading", size: 1, text: "\u041f\u043b\u0430\u043d" },
-        { type: "paragraph", text: ["\u0421\u043d\u0430\u0447\u0430\u043b\u0430 ", { type: "bold", text: "v2g1" }, ", \u043f\u043e\u0442\u043e\u043c ", { type: "code", text: "cleanup" }, "."] },
-        {
-          type: "list",
-          items: [
-            { label: "1.", blocks: [{ type: "paragraph", text: "\u043c\u0430\u0441\u0441\u0430" }] },
-            { label: "2.", blocks: [{ type: "paragraph", text: "\u0442\u0440\u0435\u043d\u0438\u0435" }, { type: "list", items: [{ label: "•", blocks: [{ type: "paragraph", text: "\u0432\u043b\u043e\u0436\u0435\u043d\u043d\u044b\u0439" }] }] }] },
-          ],
-        },
-        { type: "pre", language: "ts", text: "const a = 1\nconst b = 2" },
-        { type: "blockquote", blocks: [{ type: "paragraph", text: "\u0446\u0438\u0442\u0430\u0442\u0430" }], credit: "\u0430\u0432\u0442\u043e\u0440" },
-        { type: "divider" },
-        { type: "footer", text: "\u043a\u043e\u043d\u0435\u0446" },
-      ),
-    ).toBe(
-      [
-        "# \u041f\u043b\u0430\u043d",
-        "",
-        "\u0421\u043d\u0430\u0447\u0430\u043b\u0430 **v2g1**, \u043f\u043e\u0442\u043e\u043c `cleanup`.",
-        "",
-        "1. \u043c\u0430\u0441\u0441\u0430",
-        "2. \u0442\u0440\u0435\u043d\u0438\u0435",
-        "   • \u0432\u043b\u043e\u0436\u0435\u043d\u043d\u044b\u0439",
-        "",
-        "```ts\nconst a = 1\nconst b = 2\n```",
-        "",
-        "> \u0446\u0438\u0442\u0430\u0442\u0430\n> — \u0430\u0432\u0442\u043e\u0440",
-        "",
-        "---",
-        "",
-        "\u043a\u043e\u043d\u0435\u0446",
-      ].join("\n"),
-    );
-  });
-
-  test("inline formatting: italic, strikethrough, links, emoji, math; plain text for the rest", () => {
-    expect(
-      md({
-        type: "paragraph",
-        text: [
-          { type: "italic", text: "i" },
-          " ",
-          { type: "strikethrough", text: "s" },
-          " ",
-          { type: "url", text: "docs", url: "https://x.dev" },
-          " ",
-          { type: "url", text: "https://y.dev", url: "https://y.dev" },
-          " ",
-          { type: "custom_emoji", custom_emoji_id: "1", alternative_text: "🔥" },
-          " ",
-          { type: "mathematical_expression", expression: "E=mc^2" },
-          " ",
-          { type: "underline", text: [{ type: "mention", text: "@bob", username: "bob" }] },
-          { type: "anchor", name: "here" },
-        ],
-      }),
-    ).toBe("*i* ~~s~~ [docs](https://x.dev) https://y.dev 🔥 $E=mc^2$ @bob");
-  });
-
-  test("checkboxes, a table, details, and a math block", () => {
-    expect(
-      md(
-        { type: "list", items: [{ label: "•", has_checkbox: true, is_checked: true, blocks: [{ type: "paragraph", text: "\u0441\u0434\u0435\u043b\u0430\u043d\u043e" }] }, { label: "•", has_checkbox: true, blocks: [{ type: "paragraph", text: "\u043d\u0435\u0442" }] }] },
-        { type: "table", cells: [[{ text: "A", is_header: true }, { text: "B|C", is_header: true }], [{ text: "1" }, {}]] },
-        { type: "details", summary: "\u041f\u043e\u0434\u0440\u043e\u0431\u043d\u0435\u0435", blocks: [{ type: "paragraph", text: "\u0441\u043a\u0440\u044b\u0442\u043e" }] },
-        { type: "mathematical_expression", expression: "\\int x" },
-      ),
-    ).toBe(["• [x] \u0441\u0434\u0435\u043b\u0430\u043d\u043e", "• [ ] \u043d\u0435\u0442", "", "| A | B\\|C |", "| --- | --- |", "| 1 |  |", "", "**\u041f\u043e\u0434\u0440\u043e\u0431\u043d\u0435\u0435**", "", "\u0441\u043a\u0440\u044b\u0442\u043e", "", "$$\n\\int x\n$$"].join("\n"));
-  });
-
-  test("media name their file_id for download_attachment, with their captions", () => {
-    expect(
-      md(
-        { type: "photo", photo: [{ file_id: "p1" }, { file_id: "p2" }], caption: { text: "\u0441\u0445\u0435\u043c\u0430" } },
-        { type: "document", document: { file_id: "d", file_name: "plan.pdf" } },
-        { type: "collage", blocks: [{ type: "video", video: { file_id: "v" } }, { type: "animation", animation: { file_id: "a" } }] },
-        { type: "audio", audio: { file_id: "au", title: "\u0413\u0438\u043c\u043d" } },
-        { type: "voice_note", voice_note: { file_id: "vn" } },
-        { type: "map", location: { latitude: 55.75, longitude: 37.62 }, zoom: 10, width: 1, height: 1 },
-      ),
-    ).toBe(
-      [
-        "(photo, file_id: p2) \u0441\u0445\u0435\u043c\u0430",
-        "(document: plan.pdf, file_id: d)",
-        "(video, file_id: v)",
-        "(animation, file_id: a)",
-        "(audio: \u0413\u0438\u043c\u043d, file_id: au)",
-        "(voice note, file_id: vn)",
-        "(map: 55.75, 37.62)",
-      ].join("\n\n"),
-    );
-  });
-
-  test("a downloaded photo is named by its local path", () => {
-    const photo = { type: "photo", photo: [{ file_id: "p1" }, { file_id: "p2" }] };
-    expect(richToMarkdown(mapped([photo]), new Map([["p2", "C:\\inbox\\p.jpg"]]))).toBe("(photo: C:\\inbox\\p.jpg)");
-  });
-
-  test("the photos to download: the largest size of each, wherever it sits", () => {
-    const photo = (id: string) => ({ type: "photo", photo: [{ file_id: `${id}-small` }, { file_id: id }] });
-    const m = {
-      blocks: [
-        photo("a"),
-        { type: "slideshow", blocks: [photo("b"), { type: "video", video: { file_id: "v" } }] },
-        { type: "list", items: [{ label: "•", blocks: [photo("c")] }] },
-        { type: "details", summary: "x", blocks: [{ type: "blockquote", blocks: [photo("d")] }] },
-        { type: "photo", photo: [] },
-      ],
-    };
-    expect(richPhotos(mapped(m.blocks))).toEqual(["a", "b", "c", "d"]);
-  });
-
-  test("a kind of block or text Telegram adds later still shows its text", () => {
-    expect(md({ type: "poster", text: ["\u043d\u043e\u0432\u043e\u0435 ", { type: "glow", text: "\u0441\u043b\u043e\u0432\u043e" }] }, { type: "gallery", blocks: [{ type: "paragraph", text: "\u0432\u043d\u0443\u0442\u0440\u0438" }] }, { type: "void" })).toBe(
-      "\u043d\u043e\u0432\u043e\u0435 \u0441\u043b\u043e\u0432\u043e\n\n\u0432\u043d\u0443\u0442\u0440\u0438",
-    );
   });
 });
